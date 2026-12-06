@@ -34,6 +34,9 @@ ON attendance_records(employee_id, occurred_at);
 CREATE INDEX index_attendance_records_employee_id_is_late
 ON attendance_records(employee_id, is_late);
 
+CREATE INDEX index_attendance_records_occurred_at
+ON attendance_records(occurred_at);
+
 insertOrReplace:
 INSERT OR REPLACE INTO attendance_records (
     id_local, id_remote, employee_id, event_type, occurred_at, is_late, late_minutes,

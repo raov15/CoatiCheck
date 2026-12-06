@@ -22,10 +22,40 @@ CREATE TABLE employees (
 );
 
 CREATE INDEX index_employees_sync_status ON employees(sync_status);
+CREATE INDEX index_employees_id_remote ON employees(id_remote);
+CREATE INDEX index_employees_employee_code ON employees(employee_code);
+CREATE INDEX index_employees_active_full_name ON employees(is_active, full_name);
 
-insertOrReplace:
-INSERT OR REPLACE INTO employees
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+insertOrReplace {
+    UPDATE employees SET
+        id_remote = :id_remote,
+        employee_code = :employee_code,
+        first_name = :first_name,
+        last_name_paternal = :last_name_paternal,
+        last_name_maternal = :last_name_maternal,
+        full_name = :full_name,
+        rfc = :rfc,
+        curp = :curp,
+        nss = :nss,
+        department = :department,
+        work_start_time = :work_start_time,
+        work_end_time = :work_end_time,
+        late_tolerance_minutes = :late_tolerance_minutes,
+        late_count = :late_count,
+        absence_count = :absence_count,
+        is_active = :is_active,
+        created_at = :created_at,
+        updated_at = :updated_at,
+        sync_status = :sync_status
+    WHERE id_local = :id_local;
+
+    INSERT OR IGNORE INTO employees VALUES (
+        :id_local, :id_remote, :employee_code, :first_name, :last_name_paternal,
+        :last_name_maternal, :full_name, :rfc, :curp, :nss, :department,
+        :work_start_time, :work_end_time, :late_tolerance_minutes, :late_count,
+        :absence_count, :is_active, :created_at, :updated_at, :sync_status
+    );
+}
 
 findById:
 SELECT * FROM employees WHERE id_local = ?;

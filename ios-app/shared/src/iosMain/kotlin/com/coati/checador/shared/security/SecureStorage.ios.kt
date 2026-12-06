@@ -25,6 +25,8 @@ import platform.Foundation.create
 import platform.Security.SecItemAdd
 import platform.Security.SecItemCopyMatching
 import platform.Security.SecItemDelete
+import platform.Security.SecItemUpdate
+import platform.Security.errSecDuplicateItem
 import platform.Security.errSecItemNotFound
 import platform.Security.errSecSuccess
 import platform.Security.kSecAttrAccessible
@@ -73,14 +75,19 @@ actual class SecureStorage actual constructor(
     }
 
     actual override fun putString(key: String, value: String) {
-        remove(key)
         cfRetain(key, value.encodeToByteArray().toNSData()) { cfKey, cfValue ->
-            val status = keychainOperation(
-                baseQuery(cfKey) + mapOf(
-                    kSecValueData to cfValue,
-                    kSecAttrAccessible to kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-                )
-            ) { SecItemAdd(it, null) }
+            val attributes = mapOf(
+                kSecValueData to cfValue,
+                kSecAttrAccessible to kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            )
+            fun update(): OSStatus = keychainOperation(baseQuery(cfKey)) { query ->
+                keychainOperation(attributes) { changes -> SecItemUpdate(query, changes) }
+            }
+            var status = update()
+            if (status == errSecItemNotFound) {
+                status = keychainOperation(baseQuery(cfKey) + attributes) { SecItemAdd(it, null) }
+                if (status == errSecDuplicateItem) status = update()
+            }
             if (status != errSecSuccess) {
                 throw IllegalStateException("No se pudo guardar en el llavero (código $status)")
             }

@@ -1,0 +1,4 @@
+CREATE INDEX index_employees_id_remote ON employees(id_remote);
+CREATE INDEX index_employees_employee_code ON employees(employee_code);
+CREATE INDEX index_employees_active_full_name ON employees(is_active, full_name);
+CREATE INDEX index_attendance_records_occurred_at ON attendance_records(occurred_at);
