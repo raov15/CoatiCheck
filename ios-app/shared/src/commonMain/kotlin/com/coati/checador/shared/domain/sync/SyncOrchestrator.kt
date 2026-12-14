@@ -10,6 +10,8 @@ import com.coati.checador.shared.data.network.dto.ForeignLocationSyncRequest
 import com.coati.checador.shared.data.network.isAuthError
 import com.coati.checador.shared.domain.model.enums.SyncStatus
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.datetime.Clock
 
 /**
@@ -55,7 +57,7 @@ class SyncOrchestrator(
         db.settings.getValue(positionsKey()).executeAsOneOrNull()?.value_
             ?.split('\n')?.filter { it.isNotBlank() } ?: emptyList()
 
-    suspend fun refreshPositions(): List<String> {
+    suspend fun refreshPositions(): List<String> = syncMutex.withLock {
         val bearer = tokenStore.getBearer() ?: throw IllegalStateException("Sin token de dispositivo")
         val positions = withTokenRefresh(bearer) { token -> api.getPositions(token) }
             .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
@@ -70,21 +72,59 @@ class SyncOrchestrator(
     private fun positionsKey(): String =
         "nexora.positions.${db.devices.getCurrent().executeAsOneOrNull()?.id_local ?: "unregistered"}"
 
-    suspend fun syncAll(): SyncReport {
-        val employees = syncPendingEmployees()
-        val assignments = downloadWorkAssignments()
-        val attendance = syncPendingAttendance()
-        val locations = syncPendingForeignLocations()
-        return SyncReport(employees, assignments, attendance, locations)
+    private val syncMutex = Mutex()
+
+    suspend fun syncAll(): SyncReport = syncMutex.withLock {
+        SyncReport(
+            syncEmployeeBatches(),
+            downloadWorkAssignmentsUnlocked(),
+            syncAttendanceBatches(),
+            syncLocationBatches()
+        )
+    }
+
+    suspend fun syncPendingEmployees(): StepResult = syncMutex.withLock { syncEmployeeBatches() }
+
+    suspend fun downloadWorkAssignments(): StepResult = syncMutex.withLock { downloadWorkAssignmentsUnlocked() }
+
+    suspend fun syncPendingAttendance(): StepResult = syncMutex.withLock { syncAttendanceBatches() }
+
+    suspend fun syncPendingForeignLocations(): StepResult = syncMutex.withLock { syncLocationBatches() }
+
+    private suspend fun syncEmployeeBatches(): StepResult =
+        runBatches(db.employees.findPendingForSync().executeAsList(), ::syncEmployeeBatch)
+
+    private suspend fun syncAttendanceBatches(): StepResult {
+        val result = runBatches(db.attendance.getPendingForSync().executeAsList(), ::syncAttendanceBatch)
+        refreshBreakMetadata()
+        return result
+    }
+
+    private suspend fun syncLocationBatches(): StepResult =
+        runBatches(db.foreignLocations.getPendingForSync().executeAsList(), ::syncLocationBatch)
+
+    private suspend fun <T> runBatches(rows: List<T>, send: suspend (List<T>) -> StepResult): StepResult {
+        if (rows.isEmpty()) return StepResult.Skipped("Sin registros pendientes")
+        var errors = 0
+        var lastError: String? = null
+        for (batch in rows.chunked(100)) {
+            when (val result = send(batch)) {
+                is StepResult.Failed -> return result
+                is StepResult.OkWithErrors -> {
+                    errors += result.count
+                    lastError = result.lastError
+                }
+                else -> Unit
+            }
+        }
+        return stepResultFrom(errors, lastError)
     }
 
     // =========================================================
     // PASO 1: EMPLEADOS
     // =========================================================
 
-    suspend fun syncPendingEmployees(): StepResult {
-        val pending = db.employees.findPendingForSync().executeAsList()
-        if (pending.isEmpty()) return StepResult.Skipped("Sin empleados pendientes")
+    private suspend fun syncEmployeeBatch(pending: List<com.coati.checador.shared.data.db.Employees>): StepResult {
 
         val bearer = tokenStore.getBearer()
             ?: return StepResult.Failed("Sin token de dispositivo")
@@ -111,19 +151,21 @@ class SyncOrchestrator(
             val response = withTokenRefresh(bearer) { token ->
                 api.syncEmployees(token, request)
             }
-            for (synced in response.synced) {
-                db.employees.updateSyncResult(
-                    sync_status = SyncStatus.SYNCED,
-                    id_remote = synced.idRemote,
-                    updated_at = nowMillis(),
-                    id_local = synced.idLocal
-                )
-            }
-            for (error in response.errors) {
-                db.employees.updateSyncStatus(
-                    sync_status = SyncStatus.ERROR,
-                    id_local = error.idLocal
-                )
+            db.transaction {
+                for (synced in response.synced) {
+                    db.employees.updateSyncResult(
+                        sync_status = SyncStatus.SYNCED,
+                        id_remote = synced.idRemote,
+                        updated_at = nowMillis(),
+                        id_local = synced.idLocal
+                    )
+                }
+                for (error in response.errors) {
+                    db.employees.updateSyncStatus(
+                        sync_status = SyncStatus.ERROR,
+                        id_local = error.idLocal
+                    )
+                }
             }
             if (response.errors.isEmpty()) {
                 StepResult.Ok
@@ -133,13 +175,15 @@ class SyncOrchestrator(
                     response.errors.last().error
                 )
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
-            markEmployeesError(pending.map { it.id_local }, e.message ?: "Error de red")
+            markEmployeesError(pending.map { it.id_local })
             StepResult.Failed("employees/sync: ${e.message}")
         }
     }
 
-    private fun markEmployeesError(ids: List<String>, message: String) {
+    private fun markEmployeesError(ids: List<String>) = db.transaction {
         for (id in ids) {
             db.employees.updateSyncStatus(
                 sync_status = SyncStatus.ERROR,
@@ -152,7 +196,7 @@ class SyncOrchestrator(
     // PASO 2: WORK ASSIGNMENTS
     // =========================================================
 
-    suspend fun downloadWorkAssignments(): StepResult {
+    private suspend fun downloadWorkAssignmentsUnlocked(): StepResult {
         val bearer = tokenStore.getBearer()
             ?: return StepResult.Failed("Sin token de dispositivo")
 
@@ -195,6 +239,8 @@ class SyncOrchestrator(
             } else {
                 StepResult.OkWithErrors(ignored, "$ignored asignaciones sin empleado local")
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             StepResult.Failed("employees/work-assignments: ${e.message}")
         }
@@ -204,12 +250,7 @@ class SyncOrchestrator(
     // PASO 3: ASISTENCIAS
     // =========================================================
 
-    suspend fun syncPendingAttendance(): StepResult {
-        val pending = db.attendance.getPendingForSync().executeAsList()
-        if (pending.isEmpty()) {
-            refreshBreakMetadata()
-            return StepResult.Skipped("Sin asistencias pendientes")
-        }
+    private suspend fun syncAttendanceBatch(pending: List<com.coati.checador.shared.data.db.Attendance_records>): StepResult {
 
         val bearer = tokenStore.getBearer()
             ?: return StepResult.Failed("Sin token de dispositivo")
@@ -235,23 +276,26 @@ class SyncOrchestrator(
             val response = withTokenRefresh(bearer) { token ->
                 api.syncAttendance(token, request)
             }
-            for (synced in response.synced) {
-                db.attendance.updateSyncResult(
-                    sync_status = SyncStatus.SYNCED,
-                    id_remote = synced.idRemote,
-                    id_local = synced.idLocal
-                )
-                db.attendance.updateBreakMetadata(synced.breakKind, synced.breakNumber?.toLong(), synced.idLocal)
+            db.transaction {
+                for (synced in response.synced) {
+                    db.attendance.updateSyncResult(
+                        sync_status = SyncStatus.SYNCED,
+                        id_remote = synced.idRemote,
+                        id_local = synced.idLocal
+                    )
+                    db.attendance.updateBreakMetadata(synced.breakKind, synced.breakNumber?.toLong(), synced.idLocal)
+                }
+                for (error in response.errors) {
+                    db.attendance.updateSyncError(
+                        sync_status = SyncStatus.ERROR,
+                        last_error = error.error,
+                        id_local = error.idLocal
+                    )
+                }
             }
-            for (error in response.errors) {
-                db.attendance.updateSyncError(
-                    sync_status = SyncStatus.ERROR,
-                    last_error = error.error,
-                    id_local = error.idLocal
-                )
-            }
-            refreshBreakMetadata()
             stepResultFrom(response.errors.size, response.errors.lastOrNull()?.error)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             StepResult.Failed("attendance/sync: ${e.message}")
         }
@@ -278,9 +322,7 @@ class SyncOrchestrator(
     // PASO 4: UBICACIONES FORÁNEAS
     // =========================================================
 
-    suspend fun syncPendingForeignLocations(): StepResult {
-        val pending = db.foreignLocations.getPendingForSync().executeAsList()
-        if (pending.isEmpty()) return StepResult.Skipped("Sin ubicaciones pendientes")
+    private suspend fun syncLocationBatch(pending: List<com.coati.checador.shared.data.db.Foreign_location_points>): StepResult {
 
         val bearer = tokenStore.getBearer()
             ?: return StepResult.Failed("Sin token de dispositivo")
@@ -305,21 +347,25 @@ class SyncOrchestrator(
             val response = withTokenRefresh(bearer) { token ->
                 api.syncForeignLocations(token, request)
             }
-            for (synced in response.synced) {
-                db.foreignLocations.updateSyncResult(
-                    sync_status = SyncStatus.SYNCED,
-                    id_remote = synced.idRemote,
-                    id_local = synced.idLocal
-                )
-            }
-            for (error in response.errors) {
-                db.foreignLocations.updateSyncError(
-                    sync_status = SyncStatus.ERROR,
-                    last_error = error.error,
-                    id_local = error.idLocal
-                )
+            db.transaction {
+                for (synced in response.synced) {
+                    db.foreignLocations.updateSyncResult(
+                        sync_status = SyncStatus.SYNCED,
+                        id_remote = synced.idRemote,
+                        id_local = synced.idLocal
+                    )
+                }
+                for (error in response.errors) {
+                    db.foreignLocations.updateSyncError(
+                        sync_status = SyncStatus.ERROR,
+                        last_error = error.error,
+                        id_local = error.idLocal
+                    )
+                }
             }
             stepResultFrom(response.errors.size, response.errors.lastOrNull()?.error)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             StepResult.Failed("attendance/location/sync: ${e.message}")
         }
@@ -346,6 +392,8 @@ class SyncOrchestrator(
     ): T {
         return try {
             block(bearer)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             if (!e.isAuthError()) throw e
             val refreshed = api.refreshToken(bearer).authToken

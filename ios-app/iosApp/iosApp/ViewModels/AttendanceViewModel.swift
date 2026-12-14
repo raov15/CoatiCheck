@@ -92,6 +92,9 @@ final class AttendanceViewModel: ObservableObject {
             expectedEmployeeId: employeeId
         ) { [weak self] result, error in
             Task { @MainActor in
+                if error == nil, result?.status == .ok {
+                    AppState.shared.syncAutomatically()
+                }
                 guard let self else { return }
                 self.isProcessing = false
                 self.cancelSelection()

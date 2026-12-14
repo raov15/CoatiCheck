@@ -210,7 +210,6 @@ class SharedApp(
             status = AttendanceStatus.ERROR, employeeName = recognized.employeeName,
             message = "El movimiento no corresponde a la jornada actual. Vuelve a capturar el rostro."
         )
-        scheduler.syncNow()
         return AttendanceRegistration(
             status = AttendanceStatus.OK,
             employeeName = recognized.employeeName,
