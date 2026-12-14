@@ -2,6 +2,7 @@ import pool from './client';
 import bcrypt from 'bcryptjs';
 
 export async function initDb(): Promise<void> {
+
   await pool.query(`
     CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
@@ -89,8 +90,6 @@ export async function initDb(): Promise<void> {
        Se guarda como un texto completo para que el panel muestre
        el reglamento de asistencia y ausentismo en un área amplia.
     ========================================================= */
-
-    ALTER TABLE users ADD COLUMN IF NOT EXISTS initial_configuration_password_hash TEXT;
 
     CREATE TABLE IF NOT EXISTS company_policies (
       company_id UUID PRIMARY KEY
@@ -783,23 +782,6 @@ export async function initDb(): Promise<void> {
     ALTER TABLE qualified_incidents
       ALTER COLUMN incident_date SET NOT NULL;
 
-    ALTER TABLE company_policies ADD COLUMN IF NOT EXISTS id UUID DEFAULT gen_random_uuid();
-    ALTER TABLE company_policies ADD COLUMN IF NOT EXISTS title TEXT;
-    ALTER TABLE company_policies ADD COLUMN IF NOT EXISTS text TEXT;
-    ALTER TABLE company_policies ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
-    DO $$
-    BEGIN
-      IF EXISTS (
-        SELECT 1 FROM pg_constraint
-        WHERE conrelid = 'company_policies'::regclass
-          AND contype = 'p' AND pg_get_constraintdef(oid) = 'PRIMARY KEY (company_id)'
-      ) THEN
-        EXECUTE 'UPDATE company_policies SET title = COALESCE(title, ''Reglamento''), text = COALESCE(text, policy_text)';
-        ALTER TABLE company_policies DROP CONSTRAINT company_policies_pkey;
-        ALTER TABLE company_policies ADD PRIMARY KEY (id);
-      END IF;
-    END; $$;
-    CREATE INDEX IF NOT EXISTS idx_company_policies_company_id ON company_policies(company_id);
     CREATE INDEX IF NOT EXISTS idx_company_policies_updated_at
       ON company_policies(updated_at DESC);
 
@@ -954,6 +936,7 @@ $coati_concept$;
     ON CONFLICT DO NOTHING;
     ALTER TABLE device_enrollment_codes ADD COLUMN IF NOT EXISTS position_id UUID REFERENCES company_positions(id);
     ALTER TABLE devices ADD COLUMN IF NOT EXISTS position_id UUID REFERENCES company_positions(id);
+    CREATE TABLE IF NOT EXISTS employee_vacations(id UUID PRIMARY KEY DEFAULT gen_random_uuid(),company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,employee_id UUID NOT NULL REFERENCES employees(id_remote) ON DELETE CASCADE,start_date DATE NOT NULL,end_date DATE NOT NULL,days_taken NUMERIC NOT NULL,notes TEXT,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
     ALTER TABLE employee_vacations ADD COLUMN IF NOT EXISTS advance_confirmed BOOLEAN NOT NULL DEFAULT FALSE;
     UPDATE attendance_auto_incidents SET notes='SIN REGISTRO DE ENTRADA (probable ausentismo)'
       WHERE origin='ABSENCE' AND status='pending' AND notes='Sin registro de entrada al cumplirse el plazo';
@@ -973,6 +956,23 @@ BEGIN
 END;
 $nexora$;`);
 
+  await pool.query(`ALTER TABLE devices ADD COLUMN IF NOT EXISTS personal_enrollment BOOLEAN NOT NULL DEFAULT FALSE;
+ ALTER TABLE employees ADD COLUMN IF NOT EXISTS workdays_customized BOOLEAN NOT NULL DEFAULT FALSE;
+ ALTER TABLE employees ADD COLUMN IF NOT EXISTS workdays_customized_at TIMESTAMPTZ;
+ ALTER TABLE employees ADD COLUMN IF NOT EXISTS mobile_photo BYTEA;
+ ALTER TABLE employees ADD COLUMN IF NOT EXISTS mobile_profile_completed BOOLEAN NOT NULL DEFAULT FALSE;
+ CREATE UNIQUE INDEX IF NOT EXISTS devices_personal_employee_unique ON devices(employee_id) WHERE personal_enrollment=TRUE AND employee_id IS NOT NULL;
+ CREATE TABLE IF NOT EXISTS employee_day_categories(employee_id UUID NOT NULL REFERENCES employees(id_remote) ON DELETE CASCADE,weekday SMALLINT NOT NULL CHECK(weekday BETWEEN 1 AND 7),category_id UUID NOT NULL REFERENCES categories(id),PRIMARY KEY(employee_id,weekday));
+ CREATE TABLE IF NOT EXISTS employee_enrollment_credentials(employee_id UUID PRIMARY KEY REFERENCES employees(id_remote) ON DELETE CASCADE,code_hash TEXT UNIQUE NOT NULL,encrypted_code TEXT NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS employee_journeys(
+ id UUID PRIMARY KEY DEFAULT gen_random_uuid(), company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+ employee_id UUID NOT NULL REFERENCES employees(id_remote) ON DELETE CASCADE,entry_at BIGINT NOT NULL,work_date DATE NOT NULL,
+ target_ms BIGINT NOT NULL CHECK(target_ms>0),scheduled_break_ms BIGINT NOT NULL DEFAULT 0,overtime_allowed BOOLEAN NOT NULL DEFAULT TRUE,
+ expected_exit_at BIGINT,closed_at BIGINT,shortfall_ms BIGINT NOT NULL DEFAULT 0,resolved_at TIMESTAMPTZ,resolved_by UUID REFERENCES users(id),resolution_note TEXT,
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),UNIQUE(employee_id,entry_at));
+ CREATE TABLE IF NOT EXISTS employee_journey_pauses(id UUID PRIMARY KEY DEFAULT gen_random_uuid(),journey_id UUID NOT NULL REFERENCES employee_journeys(id) ON DELETE CASCADE,
+ started_at BIGINT NOT NULL,ended_at BIGINT CHECK(ended_at>=started_at),paused_by UUID REFERENCES users(id),resumed_by UUID REFERENCES users(id));
+ CREATE UNIQUE INDEX IF NOT EXISTS one_open_journey_pause ON employee_journey_pauses(journey_id) WHERE ended_at IS NULL;`);
   const bootstrapPassword =
     process.env.ADMIN_BOOTSTRAP_PASSWORD;
 

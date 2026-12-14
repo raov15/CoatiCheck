@@ -93,5 +93,6 @@ data class Empleado(
     /**
      * Estado de sincronización.
      */
+    val idRemoto: String? = null,
     val estadoSync: String
 )

@@ -19,6 +19,14 @@ import retrofit2.http.Header
 import retrofit2.http.POST
 
 interface CoatiApiService {
+    @GET("employees/journey-deadlines")
+    suspend fun getJourneyDeadlines(@Header("Authorization") token:String): com.coati.checador.core.network.dto.JourneyDeadlinesResponse
+
+    @GET("devices/employee-profile")
+    suspend fun getEmployeeProfile(@Header("Authorization") token: String): com.coati.checador.core.network.dto.PersonalEmployeeProfile
+    @POST("devices/employee-profile")
+    suspend fun saveEmployeeProfile(@Header("Authorization") token: String, @Body profile: Map<String,String>): com.coati.checador.core.network.dto.PersonalEmployeeSaveResult
+
     @GET("positions")
     suspend fun getPositions(@Header("Authorization") bearerToken: String): List<String>
 

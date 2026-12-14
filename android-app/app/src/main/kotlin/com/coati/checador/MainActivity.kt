@@ -49,7 +49,6 @@ import com.coati.checador.feature.attendance.HistoryScreen
 
 import com.coati.checador.feature.employeeenrollment.ui.screen.PantallaRegistroEmpleado
 import com.coati.checador.feature.deviceauth.ui.DeviceAuthScreen
-import com.coati.checador.feature.settings.SettingsScreen
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.delay
 
@@ -85,7 +84,7 @@ class MainActivity : ComponentActivity() {
                 NavHost(navController = navController, startDestination = "splash") {
                     composable("splash") {
                         SplashScreen(onTimeout = {
-                            navController.navigate("attendance") {
+                            navController.navigate("device_auth") {
                                 popUpTo("splash") { inclusive = true }
                             }
                         })
@@ -95,9 +94,6 @@ class MainActivity : ComponentActivity() {
                             onClose = { finish() },
                             onRegisterEmployee = {
                                 navController.navigate("registro_empleado")
-                            },
-                            onOpenSettings = {
-                                navController.navigate("settings")
                             },
                             onViewHistory = {
                                 navController.navigate("history")
@@ -115,22 +111,18 @@ class MainActivity : ComponentActivity() {
                     composable("registro_empleado") {
                         PantallaRegistroEmpleado(
                             onRegistroCompleto = {
-                                navController.popBackStack()
+                                navController.navigate("attendance") { popUpTo("registro_empleado") { inclusive = true } }
                             },
                             onRegresar = {
-                                navController.popBackStack()
+                                navController.navigate("device_auth") { popUpTo("registro_empleado") { inclusive = true } }
                             }
-                        )
-                    }
-                    composable("settings") {
-                        SettingsScreen(
-                            onBack = { navController.popBackStack() },
-                            onDeviceAuth = { navController.navigate("device_auth") }
                         )
                     }
                     composable("device_auth") {
                         DeviceAuthScreen(
-                            onBack = { navController.popBackStack() }
+                            onBack = { finish() },
+                            onReady = { destination -> navController.navigate(destination) { popUpTo("device_auth") { inclusive = true } } },
+                            logo = { Image(painter = painterResource(R.drawable.logo_coati), contentDescription = "NEXORA", modifier = Modifier.size(120.dp)); Text("NEXORA", fontSize = 28.sp, fontWeight = FontWeight.Bold) }
                         )
                     }
                 }
@@ -142,7 +134,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun SplashScreen(onTimeout: () -> Unit) {
     LaunchedEffect(Unit) {
-        delay(4000)
+        delay(1200)
         onTimeout()
     }
     Box(

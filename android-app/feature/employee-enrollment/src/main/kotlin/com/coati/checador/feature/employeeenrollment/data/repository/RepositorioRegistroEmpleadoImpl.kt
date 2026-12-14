@@ -125,9 +125,10 @@ class RepositorioRegistroEmpleadoImpl @Inject constructor(
             /*
              * 5. GUARDAR EMPLEADO EN ROOM
              */
-            employeeDao.insertOrReplace(
-                entidadEmpleado
-            )
+            val previous = employeeDao.findById(entidadEmpleado.idLocal)
+            if(previous == null) employeeDao.insertOrReplace(entidadEmpleado)
+            else employeeDao.update(entidadEmpleado)
+            faceProfileDao.deactivateAllForEmployee(empleado.idLocal)
 
             Timber.i(
                 "RepositorioRegistroEmpleado: empleado guardado localmente " +
@@ -375,7 +376,7 @@ class RepositorioRegistroEmpleadoImpl @Inject constructor(
                 idLocal,
 
             idRemote =
-                null,
+                idRemoto,
 
             employeeCode =
                 codigoEmpleado,

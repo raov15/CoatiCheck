@@ -1,3 +1,5 @@
+import journeysRouter, {journeyDeviceRouter,startJourneyJob} from './routes/journeys';
+import workerEnrollmentRouter, { workerDeviceRouter } from './routes/worker-enrollment';
 import administrativeAttendanceRouter from './routes/administrative-attendance';
 import { startMissingExitJob } from './services/missing-exits';
 import configurationSecurityRouter from './routes/configuration-security';
@@ -72,13 +74,17 @@ app.get('/api/health', (_req, res) => {
    RUTAS API
 ========================= */
 
+app.use('/api/devices', workerDeviceRouter);
 app.use('/api/devices', devicesRouter);
+app.use('/api/employees',journeyDeviceRouter);
 app.use('/api/employees', employeesRouter);
 app.use('/api/attendance', attendanceRouter);
 app.use('/api/positions', devicePositionsRouter);
 app.use('/api/admin/superadmin/administrative',administrativeAttendanceRouter);
   app.use('/api/admin', configurationSecurityRouter);
   app.use('/api/admin', nexoraRouter);
+app.use('/api/admin', workerEnrollmentRouter);
+app.use('/api/admin',journeysRouter);
 app.use('/api/admin', adminRouter);
 
 // Alta y asignación de trabajadores a tablets
@@ -104,6 +110,7 @@ async function start(): Promise<void> {
   try {
     await initDb();
     startAutomaticAbsenceJob();
+    startJourneyJob();
     startMissingExitJob();
 
     /*

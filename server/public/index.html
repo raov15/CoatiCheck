@@ -23,6 +23,7 @@
     if(refresh||!catalogs.has(id))catalogs.set(id,request('/api/admin/companies/'+encodeURIComponent(id)+'/positions').catch(error=>{catalogs.delete(id);throw error;}));
     return catalogs.get(id);
   }
+  window.nexoraInvalidatePositions=function(id){catalogs.delete(id);if(company()===id)void refreshSelectors();};
   window.nexoraFillPositions=async function(select,id){
     if(!select)return;select.dataset.positionsCompany=id;const old=select.value;
     try{
@@ -2713,15 +2714,16 @@ select{
  const doubles=y=>y<=2027?9:y===2028?10:y===2029?11:12;
  window.nexoraLaborRules=day=>({weekly:limit(Number(day.slice(0,4))),double:doubles(Number(day.slice(0,4))),dailyExtra:4,extraDays:4,maxDay:12,maxTriple:4,available:day>='2026-05-01'});
  window.nexoraBuildDailyRows=function(worker,events,records,from,to){
-   const days=new Map();const get=d=>{if(!days.has(d))days.set(d,{day:d,entry:null,exit:null,breakMs:0,open:null,issues:[]});return days.get(d);};let shiftDay=null;
+   const days=new Map();const get=d=>{if(!days.has(d))days.set(d,{day:d,entry:null,exit:null,breakMs:0,breakRanges:[],open:null,issues:[]});return days.get(d);};let shiftDay=null;
    for(const e of [...events].sort((a,b)=>Number(a.occurred_at)-Number(b.occurred_at))){const d=dayKey(e.occurred_at),r=get(shiftDay||d),stamp=Number(e.occurred_at);
     if(e.event_type==='CLOCK_IN'){if(shiftDay)r.issues.push('Entrada adicional sin salida previa');shiftDay=d;get(d).entry??=stamp;}
     else if(e.event_type==='MEAL_START'){if(r.open!==null)r.issues.push('Salida de pausa sin regreso previo');r.open=stamp;}
-    else if(e.event_type==='MEAL_END'){if(r.open===null)r.issues.push('Regreso sin salida de pausa');else{r.breakMs+=stamp-r.open;r.open=null;}}
+    else if(e.event_type==='MEAL_END'){if(r.open===null)r.issues.push('Regreso sin salida de pausa');else{r.breakMs+=stamp-r.open;r.breakRanges.push([r.open,stamp]);r.open=null;}}
     else if(e.event_type==='CLOCK_OUT'){r.exit=stamp;if(r.open!==null)r.issues.push('Pausa sin regreso');shiftDay=null;}
    }
    for(let d=from;d<=to;d=add(d,1)){const r=get(d),schedule=(worker.schedules||[]).find(s=>Number(s.weekday)===weekday(d)),c=schedule?.category,w=schedule?.workday;const start=minutes(w?.start_time||c?.start_time),end=minutes(w?.end_time||c?.end_time);
     r.planned=null;if(w?.is_workday===false)r.planned=0;else if(w?.is_workday===true&&start!==null&&end!==null){let duration=(end-start+1440)%1440;let ranges=[];for(const [v,length] of [[c.meal_start_time,c.meal_duration_minutes??60],[c.rest_start_time,c.rest_duration_minutes??30]]){const p=minutes(v);if(p!==null){const pos=(p-start+1440)%1440;if(pos<duration)ranges.push([pos,Math.min(duration,pos+Number(length))]);}}ranges.sort((a,b)=>a[0]-b[0]);let removed=0,last=-1;for(const [a,b]of ranges){removed+=Math.max(0,b-Math.max(a,last));last=Math.max(last,b);}r.planned=(duration-removed)/60;}
+    if(r.entry!==null&&r.exit!==null){const ranges=[...(r.breakRanges||[])];for(const p of worker.journey_pauses||[]){if(Number(p.entry_at)!==r.entry)continue;const a=Math.max(r.entry,Number(p.started_at)),b=Math.min(r.exit,p.ended_at==null?r.exit:Number(p.ended_at));if(b>a)ranges.push([a,b]);}ranges.sort((a,b)=>a[0]-b[0]);let removed=0,end=-Infinity;for(const [a,b]of ranges){removed+=Math.max(0,b-Math.max(a,end));end=Math.max(end,b);}r.breakMs=removed;}
     r.hours=r.entry!==null&&r.exit!==null&&r.open===null&&!r.issues.length?(r.exit-r.entry-r.breakMs)/3600000:null;if(r.hours!==null&&r.hours<0){r.hours=null;r.issues.push('Duración inconsistente');}
     r.ordinary=r.hours!==null&&r.planned!==null?Math.min(r.hours,r.planned):null;r.extra=r.hours!==null&&r.planned!==null?Math.max(0,r.hours-r.planned):null;
     r.incidents=records.filter(x=>dayKey(x.occurred_at)===d);r.shift=worker.shift_type||c?.shift_type||'';r.dailyLimit=r.shift==='Nocturna'?7:r.shift==='Mixta'?7.5:['Matutina','Diurna'].includes(r.shift)?8:null;
@@ -2799,7 +2801,8 @@ select{
  };
 })();
 
-</script></head>
+</script><style>.worker-day-remove{display:inline-flex!important;visibility:visible!important;pointer-events:auto!important}.nexora-home-check{min-width:110px}#journey-debts button{margin-left:12px}#foreign-route-card canvas{background:#f1f5f9}#company-form .nexora-company-sat{grid-column:1/-1}</style>
+</head>
 
 <body>
 
@@ -2905,9 +2908,7 @@ select{
             Inicio
         </button>
 
-        <button data-page="connect-page">
-            Conectar dispositivos
-        </button>
+        
 
         <button data-page="shared-kiosk-page">
             Checadores compartidos
@@ -3201,6 +3202,21 @@ select{
 <!-- TRABAJADORES -->
 
 <section id="devices-page" class="section-page">
+<div id="worker-top-filters" class="card blue-card" aria-label="Filtros de trabajadores"><div style="display:flex;align-items:flex-end;flex-wrap:wrap;gap:12px;margin-bottom:16px">
+      <div class="records-filter" style="margin:0">
+        <label for="devices-company">Empresa</label>
+        <select id="devices-company"></select>
+      </div>
+      <div class="records-filter" style="margin:0">
+        <label for="workers-checker-filter">Dispositivo</label>
+        <select id="workers-checker-filter" aria-label="Filtrar trabajadores por dispositivo">
+          <option value="all">Todos</option>
+          <option value="other">Independientes</option>
+          <option value="shared">Compartido</option>
+        </select>
+      </div>
+    </div>
+    <div id="workers-checker-filter-status" role="status" style="font-size:13px;color:var(--muted);margin:-4px 0 12px" aria-live="polite"></div></div>
 <div class="card blue-card" style="margin-bottom:16px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
   <div><h3 style="margin:0;color:var(--blue-800)">Trabajadores</h3><p style="margin:5px 0 0;color:var(--muted);font-size:13px">Consulta y registra trabajadores.</p></div>
   <button type="button" id="worker-open-create" class="btn btn-primary">Agregar trabajador compartido</button>
@@ -3222,7 +3238,7 @@ select{
         <div><label>Cargo</label><input name="department" maxlength="120"></div>
         <div><label>Teléfono</label><input name="phone" type="tel" maxlength="30"></div>
         <div><label>Fecha de ingreso</label><input name="hire_date" type="date"></div>
-        <div><label>Sueldo diario ($)</label><input name="daily_salary" type="number" min="0" step="0.01" placeholder="0.00" required></div>
+        <div><label>Sueldo diario ($)</label><input name="daily_salary" type="number" min="0" step="0.01" placeholder="Opcional"></div>
         <div><label>Salario diario integrado (automático)</label><div class="salary-result auto-sdi">Ingresa fecha y sueldo diario</div></div>
         <div class="full"><strong style="color:var(--blue-800)">Categoría y centro de trabajo por día</strong><p class="mini-note">Elige una categoría y un centro para cada día que trabaje.</p></div>
         <div class="full tablet-worker-days"></div>
@@ -3236,21 +3252,7 @@ select{
 
 <div class="card blue-card records-card">
 
-    <div style="display:flex;align-items:flex-end;flex-wrap:wrap;gap:12px;margin-bottom:16px">
-      <div class="records-filter" style="margin:0">
-        <label for="devices-company">Empresa</label>
-        <select id="devices-company"></select>
-      </div>
-      <div class="records-filter" style="margin:0">
-        <label for="workers-checker-filter">Dispositivo</label>
-        <select id="workers-checker-filter" aria-label="Filtrar trabajadores por dispositivo">
-          <option value="all">Todos</option>
-          <option value="other">Independientes</option>
-          <option value="shared">Compartido</option>
-        </select>
-      </div>
-    </div>
-    <div id="workers-checker-filter-status" role="status" style="font-size:13px;color:var(--muted);margin:-4px 0 12px" aria-live="polite"></div>
+    
 
     <div class="table-wrap blue-table-wrap">
         <table class="data-table blue-table" style="min-width:1780px">
@@ -4616,6 +4618,7 @@ function renderDevicesTable(){
     }
     rows.forEach(w=>{
         const tr=document.createElement("tr");
+        tr.dataset.employeeCode=String(w.employee_code||"");
         const nameParts = w.name && !w.paternal ? String(w.name).split(" ") : [];
         tr.innerHTML=`
             <td>${escapeHtml(w.employee_code || "-")}</td>
@@ -6353,6 +6356,7 @@ function renderDevicesTable(){
 
     rows.forEach(w=>{
         const tr=document.createElement("tr");
+        tr.dataset.employeeCode=String(w.employee_code||"" );
         tr.innerHTML=`
             <td>${escapeHtml(w.employee_code||"-")}</td>
             <td>${escapeHtml(w.name||"-")}</td>
@@ -7427,7 +7431,7 @@ async function bmcLoadWorkerConfig(worker){
   const companyId=String(worker?.company_id||bmcCompanyId()); const code=bmcEmployeeCode(worker);
   if(!companyId||!code)return null;
   try{
-    const response=await authorizedFetch(`/api/admin/companies/${encodeURIComponent(companyId)}/employees/${encodeURIComponent(code)}/config`);
+    const response=await authorizedFetch(`/api/admin/companies/${encodeURIComponent(companyId)}/employees/${encodeURIComponent(code)}/config`,{cache:"no-store"});
     const data=await response.json().catch(()=>({})); if(!response.ok)throw new Error(data.error||"No se pudo cargar el trabajador");
     bmcWorkerConfigCache[code]=data; return data;
   }catch(error){console.error(error);setStatus(error.message||"No se pudo cargar la configuración del trabajador.");return null;}
@@ -7502,10 +7506,10 @@ function bmcRenderDaySitesFromConfig(cfg={}, forceCategoryDays=false){
   const customizedAt=cfg.workdays_customized_at ? new Date(cfg.workdays_customized_at).getTime() : 0;
   const categoryCfg=bmcCategoriesCache[String(category)]||{};
   const categoryUpdatedAt=categoryCfg.updated_at ? new Date(categoryCfg.updated_at).getTime() : 0;
-  const hasExplicitCustomDays = customizedAt>0 && customizedAt>=categoryUpdatedAt;
+  const hasExplicitCustomDays = cfg.workdays_customized === true || customizedAt>0;
 
   let days = (!forceCategoryDays && hasExplicitCustomDays)
-    ? [...new Set(savedRows.map(x=>Number(x.weekday)).filter(n=>Number.isInteger(n)&&n>=1&&n<=7))].sort((a,b)=>a-b)
+    ? [...new Set([...savedRows,...categoryRows].map(x=>Number(x.weekday)).filter(n=>Number.isInteger(n)&&n>=1&&n<=7))].sort((a,b)=>a-b)
     : [1,2,3,4,5,6,7];
 
   const rests=bmcCategoryRestDays(category);
@@ -7747,6 +7751,7 @@ async function bmcPersistWorkerConfig(){
       site_id:value==="__FOREIGN__"?null:(value||null)
     };
   });
+  work_sites_by_day=work_sites_by_day.filter(x=>x.work_mode==='FOREIGN'||x.site_id);
   const invalidSite=work_sites_by_day.find(x=>x.site_id && !isUuid(x.site_id));
   if(invalidSite){
     try{
@@ -7767,12 +7772,12 @@ async function bmcPersistWorkerConfig(){
   const salaryValue=salaryRaw===""?null:Number(salaryRaw);
   if(salaryValue!==null&&(!Number.isFinite(salaryValue)||salaryValue<0||salaryValue>9999999999.99)){setStatus("Ingresa un salario diario válido.");return;}
   const categories_by_day=bmcWorkerDayCategoryMap();
-  if(categories_by_day.some(x=>!x.category_number)){setStatus("Asigna una categoría a cada día activo.");return;}
+  const configuredCategories=categories_by_day.filter(x=>x.category_number);
   // Compatibilidad con la API actual: la primera categoría diaria alimenta
   // el campo heredado category_number; no es una categoría principal del formulario.
   const legacyCategory=categories_by_day.find(x=>Number.isInteger(x.category_number)&&x.category_number>0)?.category_number||0;
-  if(!legacyCategory){setStatus("Asigna al menos una categoría a los días activos.");return;}
-  const body={categories_by_day,shift_type:document.querySelector("#worker-edit-shift-type")?.value||null,daily_salary:salaryValue,category_number:legacyCategory,hire_date:document.querySelector("#worker-edit-hire-date")?.value||null,phone:document.querySelector("#worker-edit-phone")?.value.trim()||null,first_name:firstName,last_name_paternal:paternal,last_name_maternal:maternal,full_name:computedFullName,department:document.querySelector("#worker-edit-role")?.value.trim()||null,rfc:document.querySelector("#worker-edit-rfc")?.value.trim().toUpperCase()||null,curp:document.querySelector("#worker-edit-curp")?.value.trim().toUpperCase()||null,nss:document.querySelector("#worker-edit-nss")?.value.trim()||null,work_sites_by_day};
+
+  const body={categories_by_day:configuredCategories,shift_type:document.querySelector("#worker-edit-shift-type")?.value||null,daily_salary:salaryValue,category_number:legacyCategory||null,hire_date:document.querySelector("#worker-edit-hire-date")?.value||null,phone:document.querySelector("#worker-edit-phone")?.value.trim()||null,first_name:firstName,last_name_paternal:paternal,last_name_maternal:maternal,full_name:computedFullName,department:document.querySelector("#worker-edit-role")?.value.trim()||null,rfc:document.querySelector("#worker-edit-rfc")?.value.trim().toUpperCase()||null,curp:document.querySelector("#worker-edit-curp")?.value.trim().toUpperCase()||null,nss:document.querySelector("#worker-edit-nss")?.value.trim()||null,work_sites_by_day};
   try{
     const response=await authorizedFetch(`/api/admin/companies/${encodeURIComponent(companyId)}/employees/${encodeURIComponent(code)}/config`,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const data=await response.json().catch(()=>({}));
@@ -7786,7 +7791,7 @@ async function bmcPersistWorkerConfig(){
       throw new Error("El backend respondió, pero no fue posible verificar la configuración guardada.");
     }
 
-    if(JSON.stringify(categories_by_day.map(x=>[x.weekday,x.category_number]).sort((a,b)=>a[0]-b[0]))!==JSON.stringify((savedCfg.categories_by_day||[]).map(x=>[Number(x.weekday),Number(x.category_number)]).sort((a,b)=>a[0]-b[0])))throw new Error("Las categorías por día no se guardaron en PostgreSQL. Debes actualizar el backend.");
+    if(JSON.stringify(configuredCategories.map(x=>[Number(x.weekday),Number(x.category_number)]).sort((a,b)=>a[0]-b[0]))!==JSON.stringify((savedCfg.categories_by_day||[]).map(x=>[Number(x.weekday),Number(x.category_number)]).sort((a,b)=>a[0]-b[0])))throw new Error("Las categorías por día devueltas por el servidor no coinciden con las enviadas. Actualiza la página y revisa la configuración.");
     // Verificar también centro y modalidad por cada día; no dar éxito si la API los ignora.
     const normalizeSites=rows=>(rows||[]).map(x=>({
       weekday:Number(x.weekday),
@@ -7816,7 +7821,7 @@ async function bmcPersistWorkerConfig(){
       ["NSS",body.nss,savedCfg.nss],
       ["teléfono",body.phone,savedCfg.phone],
       ["fecha de ingreso",expectedHire,returnedHire],
-      ["categoría de compatibilidad",String(legacyCategory),String(savedCfg.category_number||"")],
+      ["categoría de compatibilidad",String(legacyCategory||""),String(savedCfg.category_number||"")],
       ["salario diario",body.daily_salary===null?"":Number(body.daily_salary).toFixed(2),savedCfg.daily_salary==null?"":Number(savedCfg.daily_salary).toFixed(2)],
     ];
     const mismatch=scalarChecks.find(([,expected,returned])=>!sameText(expected,returned));
@@ -9103,6 +9108,7 @@ bmcInjectOvertimeReport();
 
     if(!companyId)return [];
 
+    if(window.nexoraFetchRouteRows){foreignLocationRecords=await window.nexoraFetchRouteRows(companyId,workerCode,date);return foreignLocationRecords;}
     const params=new URLSearchParams();
     if(workerCode)params.set("employeeCode",workerCode);
     if(date)params.set("date",date);
@@ -9138,7 +9144,7 @@ bmcInjectOvertimeReport();
     card.innerHTML=`
       <div class="card-title">
         <div>
-          <h3>Recorrido foráneo</h3>
+          <h3>Recorrido teletrabajo / foráneo</h3>
           <p class="settings-intro"></p>
         </div>
       </div>
@@ -9158,58 +9164,54 @@ bmcInjectOvertimeReport();
     document.querySelector('#foreign-route-refresh')?.addEventListener('click',renderForeignRoute);
     document.querySelector('#foreign-route-worker')?.addEventListener('change',renderForeignRoute);
     document.querySelector('#foreign-route-date')?.addEventListener('change',renderForeignRoute);
+    document.querySelector('#report-company')?.addEventListener('change',renderForeignRoute);
     refreshForeignWorkers();
   }
 
+  let foreignWorkersRequest=0,foreignRouteRender=0;
   async function refreshForeignWorkers(){
-    if(typeof bmcWarmWorkerConfigs==='function'){
-      try{ await bmcWarmWorkerConfigs(); }catch(error){ console.error('No se pudieron cargar configuraciones foráneas',error); }
-    }
     const sel=document.querySelector('#foreign-route-worker');if(!sel)return;
-    const current=sel.value;
-    const found=new Map();
-    const selectedDate=document.querySelector('#foreign-route-date')?.value||'';
-    const selectedDay=selectedDate ? new Date(`${selectedDate}T12:00:00`).getDay() : null;
-    const weekday=selectedDay===0?7:selectedDay;
-    mergedWorkers().forEach(w=>{
-      const code=bmcEmployeeCode(w);
-      const cfg=bmcWorkerConfigCache?.[code]||{};
-      const rows=Array.isArray(cfg.work_sites_by_day)?cfg.work_sites_by_day:[];
-      const isForeign=Number.isInteger(weekday)
-        ? rows.some(x=>Number(x.weekday)===weekday && String(x.work_mode||'').toUpperCase()==='FOREIGN')
-        : rows.some(x=>String(x.work_mode||'').toUpperCase()==='FOREIGN');
-      if(isForeign)found.set(code,fullWorkerName(w));
-    });
-    sel.innerHTML='<option value="">Todos los foráneos</option>'+
-      [...found.entries()].sort((a,b)=>a[1].localeCompare(b[1],'es'))
-        .map(([code,name])=>`<option value="${escapeHtml(code)}">${escapeHtml(name)}</option>`).join('');
-    if([...sel.options].some(o=>o.value===current))sel.value=current;
+    const ticket=++foreignWorkersRequest,current=sel.value;
+    const companyId=document.querySelector('#report-company')?.value||'';
+    const date=document.querySelector('#foreign-route-date')?.value||dateKeyLocal(new Date());
+    if(!companyId){sel.replaceChildren(new Option('Selecciona una empresa',''));sel.disabled=true;return;}
+    sel.disabled=true;
+    try{
+      const params=new URLSearchParams({date});
+      const response=await authorizedFetch('/api/admin/companies/'+encodeURIComponent(companyId)+'/home-office-workers?'+params);
+      const data=await response.json().catch(()=>({}));
+      if(ticket!==foreignWorkersRequest)return;
+      if(!response.ok)throw Error(data.error||'No se pudieron cargar los trabajadores');
+      const rows=(Array.isArray(data)?data:[]).filter(w=>w.employee_code&&w.full_name);
+      rows.sort((a,b)=>String(a.full_name).localeCompare(String(b.full_name),'es'));
+      if(!rows.length){sel.replaceChildren(new Option('Sin trabajadores de teletrabajo / foráneo ni recorridos guardados este día',''));sel.disabled=true;return;}
+      sel.replaceChildren(...rows.map(w=>new Option(w.full_name,String(w.employee_code))));
+      sel.value=rows.some(w=>String(w.employee_code)===current)?current:String(rows[0].employee_code);
+      sel.disabled=false;
+    }catch(error){
+      if(ticket!==foreignWorkersRequest)return;
+      sel.replaceChildren(new Option(error.message||'No se pudieron cargar los nombres',''));sel.disabled=true;
+    }
   }
 
   async function renderForeignRoute(){
+    const renderTicket=++foreignRouteRender;
     ensureForeignRouteCard();
+    window.nexoraEnsureRouteCompany?.();
     await refreshForeignWorkers();
-
+    if(renderTicket!==foreignRouteRender)return;
+    const companyId=document.querySelector('#report-company')?.value||'';
     const workerCode=document.querySelector('#foreign-route-worker')?.value||'';
     const date=document.querySelector('#foreign-route-date')?.value||'';
-    const map=document.querySelector('#foreign-route-map');
-    const list=document.querySelector('#foreign-route-list');
-    const summary=document.querySelector('#foreign-route-summary');
+    const map=document.querySelector('#foreign-route-map'),list=document.querySelector('#foreign-route-list'),summary=document.querySelector('#foreign-route-summary');
     if(!map||!list||!summary)return;
-
-    summary.innerHTML='<span class="foreign-route-chip">Cargando puntos GPS...</span>';
-
-    try{
-      await loadForeignLocationRecords();
-    }catch(error){
-      console.error("Error cargando recorrido foráneo:",error);
-      summary.innerHTML='<span class="foreign-route-chip">0 puntos GPS</span>';
-      map.innerHTML=`<div class="foreign-route-empty">${escapeHtml(error?.message||"No se pudieron cargar los puntos GPS.")}</div>`;
-      list.innerHTML='';
-      return;
-    }
-
+    const download=document.querySelector('#route-download');if(download)download.disabled=!companyId||!workerCode;
+    if(!companyId||!workerCode){summary.textContent='';list.replaceChildren();map.innerHTML='<div class="foreign-route-empty"></div>';map.firstElementChild.textContent=!companyId?'Selecciona una empresa para consultar sus trabajadores.':document.querySelector('#foreign-route-worker')?.selectedOptions[0]?.textContent||'Selecciona un trabajador.';return;}
+    summary.textContent='Cargando puntos GPS…';
+    try{await loadForeignLocationRecords();}catch(error){if(renderTicket!==foreignRouteRender)return;summary.textContent='Error de consulta; no se pudo comprobar el número de puntos.';map.innerHTML='<div class="foreign-route-empty"></div>';map.firstElementChild.textContent=error.message||'No se pudieron cargar los puntos. Intenta nuevamente.';list.replaceChildren();return;}
+    if(renderTicket!==foreignRouteRender||companyId!==document.querySelector('#report-company')?.value)return;
     const rows=foreignRouteRecords(workerCode,date);
+    if(window.nexoraRenderRoute){await window.nexoraRenderRoute({rows,date,workerCode,map,list,summary});return;}
 
     summary.innerHTML=`<span class="foreign-route-chip">${rows.length} punto${rows.length===1?'':'s'} GPS</span>`+
       (date?`<span class="foreign-route-chip">${escapeHtml(date)}</span>`:'');
@@ -10048,10 +10050,11 @@ if(typeof oldRender==='function')window.renderCompanies=function(target,data){ol
     const dialog=document.createElement('form');dialog.className='company-edit-dialog';dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');
     const heading=document.createElement('h3');heading.textContent='Editar empresa';dialog.append(heading);
     const fields={};
+    dialog.nexoraCompanyFields=fields;
     function field(parent,key,label,value,type){const wrap=document.createElement('label');wrap.textContent=label;const input=document.createElement('input');input.type=type||'text';if(type!=='file')input.value=value??'';wrap.append(input);parent.append(wrap);fields[key]=input;return input;}
     function grid(){const g=document.createElement('div');g.className='company-edit-grid';dialog.append(g);return g;}
     let g=grid();field(g,'company_name','Nombre de la empresa',company.name).required=true;field(g,'slug','Identificador (slug)',company.slug).required=true;
-    const typeWrap=document.createElement('label');typeWrap.textContent='Tipo de persona';const type=document.createElement('select');[['fisica','Persona física'],['moral','Persona moral']].forEach(([v,t])=>{const o=document.createElement('option');o.value=v;o.textContent=t;type.append(o)});type.value=profile.person_type||'moral';typeWrap.append(type);g.append(typeWrap);
+    const typeWrap=document.createElement('label');typeWrap.textContent='Tipo de persona';const type=document.createElement('select');[['fisica','Persona física'],['moral','Persona moral']].forEach(([v,t])=>{const o=document.createElement('option');o.value=v;o.textContent=t;type.append(o)});type.value=profile.person_type||'moral';dialog.nexoraCompanyType=type;typeWrap.append(type);g.append(typeWrap);
     const fiscal=document.createElement('h4');fiscal.textContent='Datos fiscales';dialog.append(fiscal);g=grid();
     field(g,'rfc','RFC',profile.rfc);field(g,'name','Nombre (persona física)',profile.name);
     field(g,'curp','CURP',profile.curp);field(g,'nss','Número de Seguridad Social',profile.nss);
@@ -10428,7 +10431,7 @@ window.tabletWorkerForm = (function(){
      ]);
      if(!Array.isArray(sites)||!Array.isArray(categories))throw Error('No se recibieron centros o categorías válidos');
      const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-     const siteOptions='<option value="">Sin asignar</option>'+sites.map(x=>`<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('');
+     const siteOptions='<option value="">Sin asignar</option><option value="__FOREIGN__">Teletrabajo / foráneo</option>'+sites.map(x=>`<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('');
      const catOptions='<option value="">Sin categoría</option>'+categories.map(x=>`<option value="${esc(x.category_number)}">${esc(x.name||'Categoría '+x.category_number)}</option>`).join('');
      box.innerHTML=`<div class="tablet-day-row" style="margin-bottom:10px"><div><label>Centro de trabajo</label><select class="tablet-all-site">${siteOptions}</select></div><div><label>Categoría</label><select class="tablet-all-category">${catOptions}</select></div><button type="button" class="btn btn-soft tablet-apply-all">Aplicar a todos</button></div>`+
        days.map((day,i)=>`<div class="tablet-day-row" data-day="${i+1}"><strong>${day}</strong><select class="tablet-day-site" aria-label="Centro ${day}">${siteOptions}</select><select class="tablet-day-category" aria-label="Categoría ${day}">${catOptions}</select></div>`).join('');
@@ -10441,12 +10444,12 @@ window.tabletWorkerForm = (function(){
    const sites=[],cats=[];
    form.querySelectorAll('[data-day]').forEach(row=>{
      const weekday=Number(row.dataset.day),site=row.querySelector('.tablet-day-site').value,cat=row.querySelector('.tablet-day-category').value;
-     if(site||cat){if(!site||!cat)throw Error('Completa el centro y la categoría de cada día seleccionado.');sites.push({weekday,work_mode:'SITE',site_id:site});cats.push({weekday,category_number:Number(cat)});}
+     if(site)sites.push({weekday,work_mode:site==='__FOREIGN__'?'FOREIGN':'SITE',site_id:site==='__FOREIGN__'?null:site});if(cat)cats.push({weekday,category_number:Number(cat)});
    });
-   if(!sites.length)throw Error('Selecciona al menos un día con centro y categoría.');
-   if(!data.hire_date)throw Error('Indica la fecha de ingreso.');
-   if(!data.daily_salary||!Number.isFinite(Number(data.daily_salary))||Number(data.daily_salary)<=0)throw Error('Ingresa un sueldo diario válido.');
-   return {data,config:{hire_date:data.hire_date,daily_salary:Number(data.daily_salary),category_number:cats[0].category_number,categories_by_day:cats,work_sites_by_day:sites}};
+
+
+   if(data.daily_salary!==''&&(!Number.isFinite(Number(data.daily_salary))||Number(data.daily_salary)<0))throw Error('Revisa el sueldo diario.');
+   return {data,config:{hire_date:data.hire_date,daily_salary:data.daily_salary===''?null:Number(data.daily_salary),category_number:cats[0]?.category_number||null,categories_by_day:cats,work_sites_by_day:sites}};
  }
  async function save(form,companyId,checkerId,request){
    const {data,config}=payload(form);
@@ -10650,7 +10653,7 @@ document.getElementById('shared-kiosk-copy-url-btn')?.addEventListener('click', 
 })();
 </script>
 
-<script src="https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.bundle.js"></script>
+<script src="vendor/xlsx.bundle.js"></script>
 <script>
 (function(){
  const q=id=>document.getElementById(id);
@@ -10841,5 +10844,12 @@ document.getElementById('shared-kiosk-copy-url-btn')?.addEventListener('click', 
 (function(){function add(){const salary=document.getElementById('worker-edit-daily-salary');if(!salary||document.getElementById('worker-edit-shift-type'))return;const field=document.createElement('div');field.className='modal-field';field.innerHTML='<label>Tipo de jornada</label><select id="worker-edit-shift-type"><option value="">Usar jornada de categoría</option><option>Matutina</option><option>Diurna</option><option>Nocturna</option><option>Mixta</option></select>';salary.closest('.salary-grid').before(field);}window.nexoraEnsureWorkerShift=add;document.addEventListener('click',()=>setTimeout(add,0));if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',add);else add();})();
 </script><script id="nexora-administrative-stars">(function(){let codes=new Set(),company='',version=0;function apply(){for(const row of document.querySelectorAll('#devices tr')){row.querySelector('.nexora-admin-star')?.remove();const cells=row.querySelectorAll('td');if(cells.length<2||!codes.has(cells[0].textContent.trim()))continue;const star=document.createElement('span');star.className='nexora-admin-star';star.textContent=' ★';star.title='Registro Individual activado';star.setAttribute('aria-label','Registro individual activado');star.style.cssText='color:#b7791f;font-weight:800;margin-left:5px';cells[1].append(star);}}
 async function load(){const id=document.querySelector('#devices-company')?.value||'';const current=++version;company=id;codes.clear();apply();if(!id||!sessionStorage.getItem(tokenKey))return;try{const response=await authorizedFetch('/api/admin/companies/'+encodeURIComponent(id)+'/administrative-workers');if(!response.ok)return;const rows=await response.json();if(current!==version)return;codes=new Set(rows.map(r=>String(r.employee_code)));apply();}catch(e){console.error(e);}}
-function init(){const body=document.getElementById('devices');if(body)new MutationObserver(apply).observe(body,{childList:true});document.querySelector('#devices-company')?.addEventListener('change',load);document.querySelector('[data-page="devices-page"]')?.addEventListener('click',load);const old=loadDevices;window.loadDevices=async function(...args){await old.apply(this,args);await load();};}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();})();</script></body>
+function init(){const body=document.getElementById('devices');if(body)new MutationObserver(apply).observe(body,{childList:true});document.querySelector('#devices-company')?.addEventListener('change',load);document.querySelector('[data-page="devices-page"]')?.addEventListener('click',load);const old=loadDevices;window.loadDevices=async function(...args){await old.apply(this,args);await load();};}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();})();</script><script src="access-ui.js?v=20261209b"></script>
+<script src="worker-upgrade.js?v=20261211e"></script>
+<script src="route-map.js?v=20261210a"></script>
+<script src="journey-controls.js?v=20261209d"></script>
+<script src="home-summary.js?v=20261209e"></script>
+<script src="company-banners.js?v=20261211a"></script>
+</body>
 </html>
+

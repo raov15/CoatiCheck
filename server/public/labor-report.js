@@ -12,15 +12,16 @@
  const doubles=y=>y<=2027?9:y===2028?10:y===2029?11:12;
  window.nexoraLaborRules=day=>({weekly:limit(Number(day.slice(0,4))),double:doubles(Number(day.slice(0,4))),dailyExtra:4,extraDays:4,maxDay:12,maxTriple:4,available:day>='2026-05-01'});
  window.nexoraBuildDailyRows=function(worker,events,records,from,to){
-   const days=new Map();const get=d=>{if(!days.has(d))days.set(d,{day:d,entry:null,exit:null,breakMs:0,open:null,issues:[]});return days.get(d);};let shiftDay=null;
+   const days=new Map();const get=d=>{if(!days.has(d))days.set(d,{day:d,entry:null,exit:null,breakMs:0,breakRanges:[],open:null,issues:[]});return days.get(d);};let shiftDay=null;
    for(const e of [...events].sort((a,b)=>Number(a.occurred_at)-Number(b.occurred_at))){const d=dayKey(e.occurred_at),r=get(shiftDay||d),stamp=Number(e.occurred_at);
     if(e.event_type==='CLOCK_IN'){if(shiftDay)r.issues.push('Entrada adicional sin salida previa');shiftDay=d;get(d).entry??=stamp;}
     else if(e.event_type==='MEAL_START'){if(r.open!==null)r.issues.push('Salida de pausa sin regreso previo');r.open=stamp;}
-    else if(e.event_type==='MEAL_END'){if(r.open===null)r.issues.push('Regreso sin salida de pausa');else{r.breakMs+=stamp-r.open;r.open=null;}}
+    else if(e.event_type==='MEAL_END'){if(r.open===null)r.issues.push('Regreso sin salida de pausa');else{r.breakMs+=stamp-r.open;r.breakRanges.push([r.open,stamp]);r.open=null;}}
     else if(e.event_type==='CLOCK_OUT'){r.exit=stamp;if(r.open!==null)r.issues.push('Pausa sin regreso');shiftDay=null;}
    }
    for(let d=from;d<=to;d=add(d,1)){const r=get(d),schedule=(worker.schedules||[]).find(s=>Number(s.weekday)===weekday(d)),c=schedule?.category,w=schedule?.workday;const start=minutes(w?.start_time||c?.start_time),end=minutes(w?.end_time||c?.end_time);
     r.planned=null;if(w?.is_workday===false)r.planned=0;else if(w?.is_workday===true&&start!==null&&end!==null){let duration=(end-start+1440)%1440;let ranges=[];for(const [v,length] of [[c.meal_start_time,c.meal_duration_minutes??60],[c.rest_start_time,c.rest_duration_minutes??30]]){const p=minutes(v);if(p!==null){const pos=(p-start+1440)%1440;if(pos<duration)ranges.push([pos,Math.min(duration,pos+Number(length))]);}}ranges.sort((a,b)=>a[0]-b[0]);let removed=0,last=-1;for(const [a,b]of ranges){removed+=Math.max(0,b-Math.max(a,last));last=Math.max(last,b);}r.planned=(duration-removed)/60;}
+    if(r.entry!==null&&r.exit!==null){const ranges=[...(r.breakRanges||[])];for(const p of worker.journey_pauses||[]){if(Number(p.entry_at)!==r.entry)continue;const a=Math.max(r.entry,Number(p.started_at)),b=Math.min(r.exit,p.ended_at==null?r.exit:Number(p.ended_at));if(b>a)ranges.push([a,b]);}ranges.sort((a,b)=>a[0]-b[0]);let removed=0,end=-Infinity;for(const [a,b]of ranges){removed+=Math.max(0,b-Math.max(a,end));end=Math.max(end,b);}r.breakMs=removed;}
     r.hours=r.entry!==null&&r.exit!==null&&r.open===null&&!r.issues.length?(r.exit-r.entry-r.breakMs)/3600000:null;if(r.hours!==null&&r.hours<0){r.hours=null;r.issues.push('Duración inconsistente');}
     r.ordinary=r.hours!==null&&r.planned!==null?Math.min(r.hours,r.planned):null;r.extra=r.hours!==null&&r.planned!==null?Math.max(0,r.hours-r.planned):null;
     r.incidents=records.filter(x=>dayKey(x.occurred_at)===d);r.shift=worker.shift_type||c?.shift_type||'';r.dailyLimit=r.shift==='Nocturna'?7:r.shift==='Mixta'?7.5:['Matutina','Diurna'].includes(r.shift)?8:null;

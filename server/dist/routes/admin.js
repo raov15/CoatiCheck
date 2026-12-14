@@ -3,6 +3,8 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.startAutomaticAbsenceJob = startAutomaticAbsenceJob;
+const break_policy_1 = require("../services/break-policy");
 const express_1 = require("express");
 const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
@@ -198,6 +200,12 @@ router.delete('/companies/:companyId', user_auth_1.userAuthMiddleware, user_auth
 });
 router.post('/companies/:companyId/enrollment-codes', user_auth_1.userAuthMiddleware, user_auth_1.requirePasswordChangeComplete, (0, user_auth_1.requireRole)('admin', 'superadmin'), async (req, res) => {
     const { expires_in_minutes = 30 } = req.body ?? {};
+    const positionName = String(req.body?.position_name || '').trim();
+    const positionResult = await client_1.default.query('SELECT id FROM company_positions WHERE company_id=$1 AND lower(name)=lower($2) AND is_active', [req.params.companyId, positionName]);
+    if (!positionResult.rows[0]) {
+        res.status(400).json({ error: 'Selecciona un cargo activo del catálogo' });
+        return;
+    }
     const plainCode = crypto_1.default.randomBytes(12).toString('hex');
     const codeHash = crypto_1.default
         .createHash('sha256')
@@ -226,12 +234,14 @@ router.post('/companies/:companyId/enrollment-codes', user_auth_1.userAuthMiddle
         INSERT INTO device_enrollment_codes (
           company_id,
           site_id,
+          position_id,
           code_hash,
           expires_at
         )
         VALUES (
           $1,
           $2,
+          $5,
           $3,
           NOW() + ($4 * INTERVAL '1 minute')
         )
@@ -245,6 +255,7 @@ router.post('/companies/:companyId/enrollment-codes', user_auth_1.userAuthMiddle
         siteId,
         codeHash,
         expiresInMinutes,
+        positionResult.rows[0].id,
     ]);
     res.status(201).json({
         ...result.rows[0],
@@ -259,7 +270,7 @@ router.post('/companies/:companyId/sites', user_auth_1.userAuthMiddleware, user_
         });
         return;
     }
-    const { name, site_key = null, postal_code = null, road_type = null, street = null, street_number = null, interior_number = null, neighborhood = null, locality = null, municipality = null, state = null, between_streets = null, reference_street = null, observations = null, latitude = null, longitude = null, } = req.body ?? {};
+    const { name, site_key = null, postal_code = null, road_type = null, street = null, street_number = null, interior_number = null, neighborhood = null, locality = null, municipality = null, state = null, between_streets = null, reference_street = null, observations = null, latitude = null, longitude = null, radius_m = 300, } = req.body ?? {};
     if (typeof name !== 'string' || !name.trim()) {
         res.status(400).json({
             error: 'El nombre del sitio es requerido',
@@ -271,6 +282,10 @@ router.post('/companies/:companyId/sites', user_auth_1.userAuthMiddleware, user_
         res.status(404).json({
             error: 'Empresa no encontrada',
         });
+        return;
+    }
+    if (!Number.isFinite(Number(radius_m)) || Number(radius_m) < 1 || Number(radius_m) > 100000) {
+        res.status(400).json({ error: 'Rango permitido entre 1 y 100000 metros' });
         return;
     }
     const lat = latitude === '' || latitude == null
@@ -318,7 +333,7 @@ router.post('/companies/:companyId/sites', user_auth_1.userAuthMiddleware, user_
          VALUES (
            $1, $2, $3, $4, $5, $6, $7,
            $8, $9, $10, $11, $12, $13,
-           $14, $15, $16, $17, 300, NOW()
+           $14, $15, $16, $17, $18, NOW()
          )
          RETURNING *`, [
             companyId,
@@ -338,6 +353,7 @@ router.post('/companies/:companyId/sites', user_auth_1.userAuthMiddleware, user_
             observations,
             lat,
             lng,
+            Number(radius_m),
         ]);
         res.status(201).json(result.rows[0]);
     }
@@ -665,8 +681,7 @@ router.delete('/companies/:companyId/employees/:employeeCode', user_auth_1.userA
          * El dispositivo se conserva.
          */
         await client.query(`UPDATE devices
-         SET employee_id = NULL,
-             updated_at = NOW()
+         SET employee_id = NULL
          WHERE company_id = $1
            AND employee_id = $2`, [companyId, employee.id_remote]);
         /*
@@ -738,14 +753,14 @@ async function processAutomaticAbsences() {
              (NOW() AT TIME ZONE 'America/Mexico_City')::time AS local_time
     ), candidates AS (
       SELECT e.company_id,e.id_remote AS employee_id,
-             COALESCE(edc.category_id,e.category_id) AS category_id,
+             COALESCE(edc.category_id,CASE WHEN NOT e.workdays_customized THEN e.category_id END) AS category_id,
              dc.today AS incident_date,
              COALESCE(cw.start_time,c.start_time) AS start_time
       FROM employees e CROSS JOIN day_context dc
       LEFT JOIN employee_day_categories edc ON edc.employee_id=e.id_remote
         AND edc.weekday IN (EXTRACT(ISODOW FROM dc.today)::int,
           CASE WHEN EXTRACT(ISODOW FROM dc.today)::int=7 THEN 0 ELSE -1 END)
-      JOIN categories c ON c.id=COALESCE(edc.category_id,e.category_id)
+      JOIN categories c ON c.id=COALESCE(edc.category_id,CASE WHEN NOT e.workdays_customized THEN e.category_id END)
       JOIN category_workdays cw ON cw.category_id=c.id
         AND cw.weekday IN (EXTRACT(ISODOW FROM dc.today)::int,
           CASE WHEN EXTRACT(ISODOW FROM dc.today)::int=7 THEN 0 ELSE -1 END)
@@ -765,7 +780,7 @@ async function processAutomaticAbsences() {
     INSERT INTO attendance_auto_incidents
       (company_id,employee_id,category_id,incident_date,concept,origin,notes)
     SELECT c.company_id,c.employee_id,c.category_id,c.incident_date,
-      'Ausentismo','ABSENCE','Sin registro de entrada al cumplirse el plazo'
+      'Ausentismo','ABSENCE','SIN REGISTRO DE ENTRADA (probable ausentismo)'
     FROM candidates c CROSS JOIN day_context dc
     WHERE c.start_time ~ '^([01]?[0-9]|2[0-3]):[0-5][0-9]'
       AND dc.local_time >= CASE
@@ -786,6 +801,7 @@ async function runAbsenceJob() {
     absenceJobRunning = true;
     try {
         await processAutomaticAbsences();
+        await (0, break_policy_1.processMissingBreaks)();
     }
     catch (error) {
         console.error('Error generando ausentismo automático:', error);
@@ -794,9 +810,16 @@ async function runAbsenceJob() {
         absenceJobRunning = false;
     }
 }
-const absenceInterval = setInterval(() => { void runAbsenceJob(); }, 60000);
-absenceInterval.unref();
-void runAbsenceJob();
+let absenceInterval;
+// Llamar únicamente después de initDb: las consultas del job no deben competir
+// con ALTER TABLE durante las migraciones de arranque.
+function startAutomaticAbsenceJob() {
+    if (absenceInterval)
+        return;
+    absenceInterval = setInterval(() => { void runAbsenceJob(); }, 60000);
+    absenceInterval.unref();
+    void runAbsenceJob();
+}
 router.get('/companies/:companyId/automatic-incidents', user_auth_1.userAuthMiddleware, user_auth_1.requirePasswordChangeComplete, async (req, res) => {
     if (!canAccessCompany(req, req.params.companyId)) {
         res.status(403).json({ error: 'Acceso denegado' });
@@ -808,14 +831,24 @@ router.get('/companies/:companyId/automatic-incidents', user_auth_1.userAuthMidd
         return;
     }
     try {
-        const data = await client_1.default.query(`SELECT ai.*,e.employee_code,e.full_name AS employee_name,
-        cat.name AS category_name
+        const data = await client_1.default.query(`SELECT ai.*,a.occurred_at AS attendance_occurred_at,a.event_type AS attendance_event_type,a.break_kind,
+        CASE WHEN a.event_type IN ('MEAL_START','MEAL_END') THEN GREATEST(1,(
+          SELECT COUNT(*)::int FROM attendance_records b WHERE b.company_id=a.company_id AND b.employee_id=a.employee_id
+            AND b.event_type='MEAL_START' AND b.break_kind IS NOT DISTINCT FROM a.break_kind
+            AND (to_timestamp(b.occurred_at/1000.0) AT TIME ZONE 'America/Mexico_City')::date=
+                (to_timestamp(a.occurred_at/1000.0) AT TIME ZONE 'America/Mexico_City')::date
+            AND b.occurred_at<=a.occurred_at)) ELSE NULL END AS break_number,e.employee_code,e.full_name AS employee_name,
+        cat.name AS category_name,
+        NOT EXISTS(SELECT 1 FROM attendance_records entry WHERE entry.company_id=ai.company_id
+          AND entry.employee_id IN (e.id_local,e.id_remote::text,e.employee_code) AND entry.event_type='CLOCK_IN'
+          AND (to_timestamp(entry.occurred_at/1000.0) AT TIME ZONE 'America/Mexico_City')::date=ai.incident_date) AS missing_entry
         FROM attendance_auto_incidents ai
+        LEFT JOIN attendance_records a ON a.id_remote=ai.attendance_record_id AND a.company_id=ai.company_id
         JOIN employees e ON e.id_remote=ai.employee_id
         LEFT JOIN categories cat ON cat.id=ai.category_id
         WHERE ai.company_id=$1 AND ($2='all' OR ai.status=$2)
         ORDER BY ai.incident_date DESC,ai.created_at DESC LIMIT 500`, [req.params.companyId, status]);
-        res.json({ records: data.rows });
+        res.json({ records: data.rows.filter(r => !(r.origin === 'ABSENCE' && r.status === 'pending' && r.missing_entry === false)) });
     }
     catch (error) {
         console.error(error);
@@ -832,12 +865,18 @@ router.post('/companies/:companyId/automatic-incidents/:incidentId/review', user
         res.status(400).json({ error: 'Escribe observaciones (máximo 4000 caracteres)' });
         return;
     }
+    const concept = String(req.body?.concept ?? '').trim();
+    if (concept && !VALID_CONCEPTS.includes(concept)) {
+        res.status(400).json({ error: 'Concepto de incidencia inválido' });
+        return;
+    }
     try {
         const result = await client_1.default.query(`UPDATE attendance_auto_incidents
-        SET notes=$3,status='reviewed',reviewed_at=NOW(),reviewed_by=$4
-        WHERE company_id=$1 AND id=$2 AND status='pending' RETURNING *`, [req.params.companyId, req.params.incidentId, notes, req.user.id]);
+        SET notes=$3,status='reviewed',reviewed_at=NOW(),reviewed_by=$4,
+            concept=COALESCE(NULLIF($5, ''), concept)
+        WHERE company_id=$1 AND id=$2 RETURNING *`, [req.params.companyId, req.params.incidentId, notes, req.user.id, concept]);
         if (!result.rowCount) {
-            res.status(404).json({ error: 'Incidencia no encontrada o ya revisada' });
+            res.status(404).json({ error: 'Incidencia no encontrada' });
             return;
         }
         res.json({ saved: true, record: result.rows[0] });
@@ -869,6 +908,7 @@ const VALID_CONCEPTS = [
     'Retardo',
     'Permiso médico justificado',
     'Permiso médico no justificado',
+    'Permiso no autorizado',
     'Falta justificada',
     'Salida no autorizada',
     'Salida autorizada',
@@ -1194,6 +1234,11 @@ router.get('/companies/:companyId/foreign-locations', user_auth_1.userAuthMiddle
     const limit = Number.isInteger(requestedLimit)
         ? Math.min(Math.max(requestedLimit, 1), 5000)
         : 1000;
+    const offset = Number(req.query.offset ?? 0);
+    if (!Number.isInteger(offset) || offset < 0 || offset > 100000) {
+        res.status(400).json({ error: 'Paginación inválida' });
+        return;
+    }
     if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
         res.status(400).json({
             error: 'La fecha debe tener formato YYYY-MM-DD',
@@ -1213,8 +1258,10 @@ router.get('/companies/:companyId/foreign-locations', user_auth_1.userAuthMiddle
             values.push(date);
             conditions.push(`lp.work_date = $${values.length}::date`);
         }
-        values.push(limit);
-        const limitParam = `$${values.length}`;
+        values.push(limit + 1);
+        const limitParam = '$' + values.length;
+        values.push(offset);
+        const offsetParam = '$' + values.length;
         const result = await client_1.default.query(`
   SELECT
     lp.id,
@@ -1261,13 +1308,15 @@ router.get('/companies/:companyId/foreign-locations', user_auth_1.userAuthMiddle
 
   WHERE ${conditions.join('\n          AND ')}
 
-  ORDER BY lp.recorded_at ASC
+  ORDER BY lp.recorded_at ASC,lp.id ASC
 
-  LIMIT ${limitParam}
+  LIMIT ${limitParam} OFFSET ${offsetParam}
   `, values);
         res.json({
-            records: result.rows,
-            count: result.rows.length,
+            records: result.rows.slice(0, limit),
+            count: Math.min(result.rows.length, limit),
+            has_more: result.rows.length > limit,
+            next_offset: offset + limit,
         });
     }
     catch (error) {
@@ -1285,7 +1334,11 @@ router.patch('/companies/:companyId/sites/:siteId', user_auth_1.userAuthMiddlewa
         });
         return;
     }
-    const { name, site_key = null, postal_code = null, road_type = null, street = null, street_number = null, interior_number = null, neighborhood = null, locality = null, municipality = null, state = null, between_streets = null, reference_street = null, observations = null, latitude = null, longitude = null, } = req.body ?? {};
+    const { name, site_key = null, postal_code = null, road_type = null, street = null, street_number = null, interior_number = null, neighborhood = null, locality = null, municipality = null, state = null, between_streets = null, reference_street = null, observations = null, latitude = null, longitude = null, radius_m = 300, } = req.body ?? {};
+    if (!Number.isFinite(Number(radius_m)) || Number(radius_m) < 1 || Number(radius_m) > 100000) {
+        res.status(400).json({ error: 'Rango permitido entre 1 y 100000 metros' });
+        return;
+    }
     const lat = latitude === '' || latitude == null
         ? null
         : Number(latitude);
@@ -1323,7 +1376,7 @@ router.patch('/companies/:companyId/sites/:siteId', user_auth_1.userAuthMiddlewa
            observations=$14,
            latitude=$15,
            longitude=$16,
-           radius_m=300,
+           radius_m=$19,
            updated_at=NOW()
        WHERE id=$17
          AND company_id=$18
@@ -1346,6 +1399,7 @@ router.patch('/companies/:companyId/sites/:siteId', user_auth_1.userAuthMiddlewa
         lng,
         siteId,
         companyId,
+        Number(radius_m),
     ]);
     if (!result.rows[0]) {
         res.status(404).json({
@@ -1375,6 +1429,7 @@ router.get('/companies/:companyId/categories', user_auth_1.userAuthMiddleware, u
          tolerance_minutes,
          overtime_allowed,
          overtime_value,
+         shift_type,
          configured_at,
          created_at,
          updated_at
@@ -1619,7 +1674,7 @@ router.put('/companies/:companyId/categories/:categoryNumber', user_auth_1.userA
         });
         return;
     }
-    const { name, start_time = null, end_time = null, meal_start_time = null, meal_end_time = null, rest_start_time = null, rest_duration_minutes = 30, meal_duration_minutes = 60, tolerance_minutes = 10, overtime_allowed = true, overtime_value = null, rest_days = [], workdays = [], incidence_values = [], } = req.body ?? {};
+    const { name, shift_type = null, start_time = null, end_time = null, meal_start_time = null, meal_end_time = null, rest_start_time = null, rest_duration_minutes = 30, meal_duration_minutes = 60, tolerance_minutes = 10, overtime_allowed = true, overtime_value = null, rest_days = [], workdays = [], incidence_values = [], } = req.body ?? {};
     const tolerance = Number(tolerance_minutes);
     if (!Number.isInteger(tolerance) ||
         tolerance < 0) {
@@ -1656,6 +1711,7 @@ router.put('/companies/:companyId/categories/:categoryNumber', user_auth_1.userA
                    NULLIF(TRIM($1), ''),
                    name
                  ),
+               shift_type = COALESCE($14,shift_type),
                start_time = $2,
                end_time = $3,
                meal_start_time = $4,
@@ -1686,6 +1742,7 @@ router.put('/companies/:companyId/categories/:categoryNumber', user_auth_1.userA
             rest_start_time || null,
             Math.max(0, Number(rest_duration_minutes) || 0),
             Math.max(0, Number(meal_duration_minutes) || 0),
+            shift_type && ['Matutina', 'Diurna', 'Nocturna', 'Mixta'].includes(shift_type) ? shift_type : null,
         ]);
         const category = categoryResult.rows[0];
         if (!category) {
@@ -1834,6 +1891,7 @@ router.get('/companies/:companyId/employees/:employeeCode/config', user_auth_1.u
            e.department,
            e.hire_date,
            e.daily_salary,
+           e.shift_type,
            e.category_id,
            e.site_id,
            e.is_active,
@@ -1953,7 +2011,7 @@ router.put('/companies/:companyId/employees/:employeeCode/config', user_auth_1.u
         });
         return;
     }
-    const { category_number, hire_date = null, phone = null, first_name, last_name_paternal, last_name_maternal, full_name, department, rfc, curp, nss, daily_salary, categories_by_day, work_sites_by_day = [], } = req.body ?? {};
+    const { category_number, hire_date = null, phone = null, first_name, last_name_paternal, last_name_maternal, full_name, department, rfc, curp, nss, daily_salary, shift_type, categories_by_day, work_sites_by_day = [], } = req.body ?? {};
     const salaryProvided = Object.prototype.hasOwnProperty.call(req.body ?? {}, 'daily_salary');
     const salary = daily_salary === null || daily_salary === ''
         ? null
@@ -1963,9 +2021,8 @@ router.put('/companies/:companyId/employees/:employeeCode/config', user_auth_1.u
         res.status(400).json({ error: 'Sueldo diario inválido' });
         return;
     }
-    const categoryNumber = Number(category_number);
-    if (!Number.isInteger(categoryNumber) ||
-        categoryNumber < 1) {
+    const categoryNumber = category_number == null || category_number === '' ? null : Number(category_number);
+    if (categoryNumber !== null && (!Number.isInteger(categoryNumber) || categoryNumber < 1)) {
         res.status(400).json({
             error: 'Debe asignar una categoría válida',
         });
@@ -1994,8 +2051,7 @@ router.put('/companies/:companyId/employees/:employeeCode/config', user_auth_1.u
             dayCategoryNumbers.set(weekday, number);
         }
         const siteDays = new Set(work_sites_by_day.map((x) => Number(x?.weekday)));
-        if (siteDays.size !== dayCategoryNumbers.size ||
-            [...siteDays].some(day => !dayCategoryNumbers.has(day))) {
+        if ([...dayCategoryNumbers.keys()].some(day => !Number.isInteger(day) || day < 1 || day > 7)) {
             res.status(400).json({ error: 'Cada día con centro debe tener una categoría' });
             return;
         }
@@ -2011,7 +2067,7 @@ router.put('/companies/:companyId/employees/:employeeCode/config', user_auth_1.u
             companyId,
             categoryNumber,
         ]);
-        if (!categoryResult.rows[0]) {
+        if (categoryNumber !== null && !categoryResult.rows[0]) {
             await client.query('ROLLBACK');
             res.status(404).json({
                 error: 'Categoría no encontrada',
@@ -2044,6 +2100,7 @@ router.put('/companies/:companyId/employees/:employeeCode/config', user_auth_1.u
                  COALESCE($10, curp),
                nss =
                  COALESCE($11, nss),
+               shift_type = CASE WHEN $17::boolean THEN $16 ELSE shift_type END,
                daily_salary = CASE WHEN $14::boolean THEN $15::numeric ELSE daily_salary END,
                workdays_customized = TRUE,
                workdays_customized_at = NOW(),
@@ -2060,7 +2117,7 @@ router.put('/companies/:companyId/employees/:employeeCode/config', user_auth_1.u
              category_id,
              hire_date,
              daily_salary`, [
-            categoryResult.rows[0].id,
+            categoryResult.rows[0]?.id ?? null,
             hire_date || null,
             phone || null,
             first_name ?? null,
@@ -2075,6 +2132,8 @@ router.put('/companies/:companyId/employees/:employeeCode/config', user_auth_1.u
             employeeCode,
             salaryProvided,
             salary,
+            ['Matutina', 'Diurna', 'Nocturna', 'Mixta'].includes(shift_type) ? shift_type : null,
+            Object.prototype.hasOwnProperty.call(req.body ?? {}, 'shift_type'),
         ]);
         const employee = employeeResult.rows[0];
         if (!employee) {
@@ -2213,6 +2272,7 @@ router.put('/companies/:companyId/employees/:employeeCode/config', user_auth_1.u
              e.department,
              e.hire_date,
              e.daily_salary,
+           e.shift_type,
              e.category_id,
              e.site_id,
              e.is_active,
@@ -2279,6 +2339,10 @@ router.get('/companies/:companyId/incidents', user_auth_1.userAuthMiddleware, us
         return;
     }
     const status = String(req.query.status ?? 'pending').toLowerCase();
+    if (!['pending', 'qualified', 'all'].includes(status)) {
+        res.status(400).json({ error: 'Estado inválido' });
+        return;
+    }
     const requestedLimit = Number(req.query.limit ?? 200);
     const limit = Number.isInteger(requestedLimit)
         ? Math.min(Math.max(requestedLimit, 1), 500)
@@ -2323,7 +2387,16 @@ router.get('/companies/:companyId/incidents', user_auth_1.userAuthMiddleware, us
 
          qi.notes,
 
-         qi.qualified_at
+         qi.qualified_at,
+         timing.late_minutes,
+         a.break_kind,
+         CASE WHEN a.event_type IN ('MEAL_START','MEAL_END') THEN GREATEST(1,(
+          SELECT COUNT(*)::int FROM attendance_records b WHERE b.company_id=a.company_id AND b.employee_id=a.employee_id
+            AND b.event_type='MEAL_START' AND b.break_kind IS NOT DISTINCT FROM a.break_kind
+            AND (to_timestamp(b.occurred_at/1000.0) AT TIME ZONE 'America/Mexico_City')::date=
+                (to_timestamp(a.occurred_at/1000.0) AT TIME ZONE 'America/Mexico_City')::date
+            AND b.occurred_at<=a.occurred_at)) ELSE NULL END AS break_number,
+         COALESCE(cat.tolerance_minutes, 10) AS tolerance_minutes
 
        FROM attendance_records a
 
@@ -2334,13 +2407,32 @@ router.get('/companies/:companyId/incidents', user_auth_1.userAuthMiddleware, us
         AND (
           e.id_local = a.employee_id
           OR e.id_remote::text = a.employee_id
+          OR e.employee_code = a.employee_id
         )
 
        LEFT JOIN sites s
          ON s.id = a.site_id
 
-       LEFT JOIN categories cat
-         ON cat.id = e.category_id
+       LEFT JOIN LATERAL (
+         SELECT dc.category_id FROM employee_day_categories dc
+         WHERE dc.employee_id = e.id_remote
+           AND dc.weekday IN (EXTRACT(ISODOW FROM to_timestamp(a.occurred_at / 1000.0) AT TIME ZONE 'America/Mexico_City')::int,
+             CASE WHEN EXTRACT(ISODOW FROM to_timestamp(a.occurred_at / 1000.0) AT TIME ZONE 'America/Mexico_City')::int = 7 THEN 0 ELSE -1 END)
+         ORDER BY dc.weekday DESC LIMIT 1
+       ) daily ON TRUE
+       LEFT JOIN categories cat ON cat.id = COALESCE(daily.category_id, e.category_id)
+       LEFT JOIN category_workdays cw ON cw.category_id = cat.id
+         AND cw.weekday = EXTRACT(ISODOW FROM to_timestamp(a.occurred_at / 1000.0) AT TIME ZONE 'America/Mexico_City')::int
+       LEFT JOIN LATERAL (
+         SELECT COALESCE(NULLIF(cw.start_time, ''), NULLIF(cat.start_time, ''), NULLIF(e.start_time, '')) AS start_time
+       ) schedule ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT CASE WHEN a.event_type = 'CLOCK_IN'
+           AND schedule.start_time ~ '^([01]?[0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?$'
+           THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (
+             (to_timestamp(a.occurred_at / 1000.0) AT TIME ZONE 'America/Mexico_City')::time
+             - schedule.start_time::time)) / 60))::int ELSE 0 END AS late_minutes
+       ) timing ON TRUE
 
        LEFT JOIN qualified_incidents qi
          ON qi.attendance_record_id = a.id_remote
@@ -2358,7 +2450,9 @@ router.get('/companies/:companyId/incidents', user_auth_1.userAuthMiddleware, us
    * se conserva como salida normal y tampoco aparece
    * en Incidencias.
    */
-  AND UPPER(COALESCE(a.event_type, '')) <> 'CLOCK_OUT'
+  AND (qi.id IS NOT NULL OR (
+    a.event_type = 'CLOCK_IN' AND timing.late_minutes > COALESCE(cat.tolerance_minutes, 10)
+  ) OR COALESCE(a.late_return_minutes, 0) > 0)
 
   AND (
     ($2 = 'pending' AND qi.id IS NULL)
@@ -2377,7 +2471,12 @@ router.get('/companies/:companyId/incidents', user_auth_1.userAuthMiddleware, us
         limit,
     ]);
     res.json({
-        records: result.rows,
+        records: result.rows.map(record => ({
+            ...record,
+            incidence_type: record.concept || (Number(record.late_minutes) > Math.max(0, Number(record.tolerance_minutes))
+                ? 'Incidencia'
+                : null),
+        })),
         status,
         limit,
     });
@@ -2414,7 +2513,7 @@ router.post('/companies/:companyId/incidents/:attendanceRecordId/qualify', user_
         const recordResult = await client.query(`SELECT
              a.id_remote,
 
-             to_timestamp(a.occurred_at / 1000.0)::date AS incident_date,
+             (to_timestamp(a.occurred_at / 1000.0) AT TIME ZONE 'America/Mexico_City')::date AS incident_date,
 
              e.id_remote AS employee_id,
 
@@ -2455,17 +2554,11 @@ router.post('/companies/:companyId/incidents/:attendanceRecordId/qualify', user_
             });
             return;
         }
-        if (!record.category_id) {
-            await client.query('ROLLBACK');
-            res.status(409).json({
-                error: 'El trabajador todavía no tiene categoría asignada',
-            });
-            return;
-        }
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [companyId + ':' + record.employee_id]);
         let appliedValue = 0;
         if (concept === 'Historial' || concept === 'Salida autorizada' ||
             concept === 'Permiso médico justificado' || concept === 'Falta justificada') {
-            // Registro individual sin sanción.
+            // Registro administrativo sin sanción.
             appliedValue = 0;
         }
         else if (concept === 'Tiempo extraordinario') {
@@ -2479,77 +2572,7 @@ router.post('/companies/:companyId/incidents/:attendanceRecordId/qualify', user_
                     : Number(record.overtime_value ?? 0);
         }
         else if (concept === 'Retardo') {
-            /*
-             * REGLA DE RETARDOS:
-             *
-             * 1 retardo calificado = 1 punto.
-             * 3 puntos = 1 ausentismo.
-             * Después de 3, el conteo de puntos vuelve a empezar.
-             *
-             * El valor configurado de "Retardo" NO se utiliza
-             * como cantidad de retardos.
-             *
-             * El valor configurado de "Ausentismo" es el
-             * porcentaje que corresponde a un ausentismo.
-             */
-            const ausentismoResult = await client.query(`SELECT value
-     FROM category_incidence_values
-     WHERE category_id = $1
-       AND concept = 'Ausentismo'
-     LIMIT 1`, [record.category_id]);
-            if (!ausentismoResult.rows[0]) {
-                await client.query('ROLLBACK');
-                res.status(409).json({
-                    error: 'No existe valuación configurada para Ausentismo',
-                });
-                return;
-            }
-            const ausentismoValue = Number(ausentismoResult.rows[0].value ?? 0);
-            /*
-             * Contar retardos calificados del trabajador
-             * durante el mismo mes.
-             *
-             * Excluimos el registro actual por si se está
-             * editando una incidencia ya calificada.
-             */
-            const retardoCountResult = await client.query(`SELECT COUNT(*)::int AS total
-     FROM qualified_incidents
-     WHERE company_id = $1
-       AND employee_id = $2
-       AND concept = 'Retardo'
-       AND incident_date >=
-           date_trunc('month', $4::date)::date
-       AND incident_date <
-           (
-             date_trunc('month', $4::date)
-             + INTERVAL '1 month'
-           )::date
-       AND (
-         attendance_record_id IS NULL
-         OR attendance_record_id <> $3
-       )`, [
-                companyId,
-                record.employee_id,
-                attendanceRecordId,
-                record.incident_date,
-            ]);
-            const previousRetardos = Number(retardoCountResult.rows[0]?.total ?? 0);
-            const currentRetardoNumber = previousRetardos + 1;
-            /*
-             * Cada tercer retardo genera el porcentaje
-             * correspondiente a un Ausentismo.
-             *
-             * Retardo 1 -> 0
-             * Retardo 2 -> 0
-             * Retardo 3 -> 1.40
-             * Retardo 4 -> 0
-             * Retardo 5 -> 0
-             * Retardo 6 -> 1.40
-             */
-            appliedValue =
-                currentRetardoNumber % 3 === 0
-                    ? ausentismoValue
-                    : 0;
+            appliedValue = 0; // El reparto semanal se recalcula después del upsert.
         }
         else {
             /*
@@ -2564,14 +2587,8 @@ router.post('/companies/:companyId/incidents/:attendanceRecordId/qualify', user_
                 record.category_id,
                 concept,
             ]);
-            if (!valueResult.rows[0]) {
-                await client.query('ROLLBACK');
-                res.status(409).json({
-                    error: `No existe valuación configurada para ${concept}`,
-                });
-                return;
-            }
-            appliedValue = Number(valueResult.rows[0].value);
+            // Calificar no depende de que ya exista una valuación para el concepto.
+            appliedValue = Number(valueResult.rows[0]?.value ?? 0);
         }
         const result = await client.query(`INSERT INTO qualified_incidents (
        company_id,
@@ -2605,9 +2622,6 @@ router.post('/companies/:companyId/incidents/:attendanceRecordId/qualify', user_
        concept =
          EXCLUDED.concept,
 
-       incident_date =
-         EXCLUDED.incident_date,
-
        applied_value =
          EXCLUDED.applied_value,
 
@@ -2639,6 +2653,22 @@ router.post('/companies/:companyId/incidents/:attendanceRecordId/qualify', user_
             notes,
             req.user?.id ?? null,
         ]);
+        // Clasificación estable por día y semana: editar o calificar fuera de orden no duplica sanciones.
+        await client.query(`WITH days AS (
+      SELECT DISTINCT incident_date FROM qualified_incidents
+      WHERE company_id=$1 AND employee_id=$2 AND concept='Retardo'
+    ), numbered AS (
+      SELECT incident_date,ROW_NUMBER() OVER(PARTITION BY date_trunc('week',incident_date) ORDER BY incident_date) AS n FROM days
+    ), ranked AS (
+      SELECT q.id,q.category_id,n.n,ROW_NUMBER() OVER(PARTITION BY q.incident_date ORDER BY q.qualified_at,q.id) AS day_n
+      FROM qualified_incidents q JOIN numbered n ON n.incident_date=q.incident_date
+      WHERE q.company_id=$1 AND q.employee_id=$2 AND q.concept='Retardo'
+    ) UPDATE qualified_incidents AS q SET applied_value=CASE WHEN r.n%3=0 AND r.day_n=1
+      THEN COALESCE((SELECT value FROM category_incidence_values WHERE category_id=r.category_id AND concept='Ausentismo' LIMIT 1),0)
+      ELSE 0 END FROM ranked r WHERE q.id=r.id`, [companyId, record.employee_id]);
+        await client.query(`UPDATE attendance_auto_incidents
+       SET status='reviewed',concept=$3,notes=$4,reviewed_at=NOW(),reviewed_by=$5
+       WHERE company_id=$1 AND attendance_record_id=$2`, [companyId, attendanceRecordId, concept, notes, req.user?.id ?? null]);
         await client.query('COMMIT');
         const verification = await client_1.default.query(`SELECT
      id,
@@ -2751,17 +2781,15 @@ router.get('/companies/:companyId/employees/:employeeCode/incidence-counts', use
      ),
 
      retardo_data AS (
-
-       SELECT
-         COALESCE(
-           (
-             SELECT total
-             FROM monthly_counts
-             WHERE concept = 'Retardo'
-           ),
-           0
-         )::int AS total_retardos
-
+       SELECT COUNT(DISTINCT incident_date)::int AS total_retardos,
+       COALESCE((SELECT COUNT(*) FROM (
+         SELECT incident_date,ROW_NUMBER() OVER(PARTITION BY date_trunc('week',incident_date) ORDER BY incident_date) AS n
+         FROM (SELECT DISTINCT incident_date FROM qualified_incidents WHERE company_id=$1 AND employee_id=$2 AND concept='Retardo') d
+       ) w WHERE n%3=0 AND incident_date>=date_trunc('month',NOW() AT TIME ZONE 'America/Mexico_City')::date
+       AND incident_date<(date_trunc('month',NOW() AT TIME ZONE 'America/Mexico_City')+INTERVAL '1 month')::date),0)::int AS converted_absences
+       FROM qualified_incidents WHERE company_id=$1 AND employee_id=$2 AND concept='Retardo'
+       AND incident_date>=date_trunc('week',NOW() AT TIME ZONE 'America/Mexico_City')::date
+       AND incident_date<date_trunc('week',NOW() AT TIME ZONE 'America/Mexico_City')::date+7
      )
 
      SELECT
@@ -2787,7 +2815,7 @@ router.get('/companies/:companyId/employees/:employeeCode/incidence-counts', use
            )
            +
            (
-             SELECT FLOOR(total_retardos / 3.0)::int
+             SELECT converted_absences
              FROM retardo_data
            )
 
@@ -2976,71 +3004,134 @@ router.get('/companies/:companyId/history-export', user_auth_1.userAuthMiddlewar
         return;
     }
     try {
-        const result = await client_1.default.query(`WITH movements AS (
+        // La consulta del historial no debe depender de generar alertas nuevas.
+        // Esa labor se ejecuta periódicamente y después de sincronizar checadas.
+        const result = await client_1.default.query(`WITH late_days AS (
+          SELECT DISTINCT ON (employee_id,incident_date) id,employee_id,incident_date
+          FROM qualified_incidents WHERE company_id=$1 AND concept='Retardo'
+          ORDER BY employee_id,incident_date,qualified_at,id
+        ), weekly_lates AS (
+          SELECT id,ROW_NUMBER() OVER(PARTITION BY employee_id,date_trunc('week',incident_date) ORDER BY incident_date) AS n FROM late_days
+        ), movements AS (
           SELECT a.*, e.id_remote AS worker_id, e.employee_code, e.full_name,
                  e.category_id, e.site_id AS employee_site_id,
                  cat.name AS category_name,
-                 (a.event_type = 'CLOCK_IN' AND
-                   (to_timestamp(a.occurred_at / 1000.0) AT TIME ZONE 'America/Mexico_City')::time
-                   > (CASE WHEN cat.start_time ~ '^([01]?[0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?$' THEN cat.start_time::time END) + make_interval(mins => COALESCE(cat.tolerance_minutes, 0))) AS is_late
+                 timing.late_minutes,
+                 COUNT(*) FILTER(WHERE a.event_type='MEAL_START') OVER (
+                   PARTITION BY a.company_id,a.employee_id,a.break_kind,
+                     (to_timestamp(a.occurred_at/1000.0) AT TIME ZONE 'America/Mexico_City')::date
+                   ORDER BY a.occurred_at,a.id_remote ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                 )::int AS break_number,
+                 (a.event_type = 'CLOCK_IN' AND timing.late_minutes > COALESCE(cat.tolerance_minutes, 10)) AS is_late
           FROM attendance_records a
           JOIN employees e ON e.company_id = a.company_id
             AND a.employee_id IN (e.id_local, e.id_remote::text, e.employee_code)
-          LEFT JOIN categories cat ON cat.id = e.category_id AND cat.company_id = a.company_id
+       LEFT JOIN LATERAL (
+         SELECT dc.category_id FROM employee_day_categories dc
+         WHERE dc.employee_id = e.id_remote
+           AND dc.weekday IN (EXTRACT(ISODOW FROM to_timestamp(a.occurred_at / 1000.0) AT TIME ZONE 'America/Mexico_City')::int,
+             CASE WHEN EXTRACT(ISODOW FROM to_timestamp(a.occurred_at / 1000.0) AT TIME ZONE 'America/Mexico_City')::int = 7 THEN 0 ELSE -1 END)
+         ORDER BY dc.weekday DESC LIMIT 1
+       ) daily ON TRUE
+       LEFT JOIN categories cat ON cat.id = COALESCE(daily.category_id, e.category_id)
+       LEFT JOIN category_workdays cw ON cw.category_id = cat.id
+         AND cw.weekday = EXTRACT(ISODOW FROM to_timestamp(a.occurred_at / 1000.0) AT TIME ZONE 'America/Mexico_City')::int
+       LEFT JOIN LATERAL (
+         SELECT COALESCE(NULLIF(cw.start_time, ''), NULLIF(cat.start_time, ''), NULLIF(e.start_time, '')) AS start_time
+       ) schedule ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT CASE WHEN a.event_type = 'CLOCK_IN'
+           AND schedule.start_time ~ '^([01]?[0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?$'
+           THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (
+             (to_timestamp(a.occurred_at / 1000.0) AT TIME ZONE 'America/Mexico_City')::time
+             - schedule.start_time::time)) / 60))::int ELSE 0 END AS late_minutes
+       ) timing ON TRUE
           WHERE a.company_id = $1
         ), history AS (
-          SELECT a.employee_code, a.full_name, a.event_type, a.occurred_at,
-                 COALESCE(qi.concept, ai.concept) AS concept,
+          SELECT a.employee_code, a.full_name, a.worker_id, qi.id AS qualification_id,a.record_origin, a.event_type, a.occurred_at,
+                 COALESCE(qi.concept, ai.concept, CASE WHEN a.is_late THEN
+                   'Incidencia'
+                   WHEN a.late_return_minutes > 0 THEN 'Retardo' END) AS concept,
                  qi.applied_value, COALESCE(qi.notes, ai.notes) AS notes,
                  COALESCE(qi.qualified_at, ai.reviewed_at) AS qualified_at,
                  a.category_name, a.category_id, COALESCE(a.site_id, a.employee_site_id) AS site_id,
                  COALESCE(a.is_late, FALSE) AS is_late,
-                 qi.id IS NOT NULL OR ai.id IS NOT NULL AS is_incident
+                 qi.id IS NOT NULL OR ai.id IS NOT NULL OR COALESCE(a.is_late, FALSE) OR a.late_return_minutes > 0 AS is_incident,
+                 CASE WHEN qi.id IS NOT NULL OR ai.status = 'reviewed' THEN 'qualified'
+                   WHEN ai.id IS NOT NULL OR a.is_late OR a.late_return_minutes > 0 THEN 'pending'
+                   ELSE 'normal' END AS review_status, a.break_kind, a.break_number
           FROM movements a
           LEFT JOIN qualified_incidents qi ON qi.attendance_record_id = a.id_remote AND qi.company_id = $1
           LEFT JOIN LATERAL (
             SELECT i.* FROM attendance_auto_incidents i
-            WHERE i.company_id = $1 AND i.attendance_record_id = a.id_remote AND i.status = 'reviewed'
+            WHERE i.company_id = $1 AND i.attendance_record_id = a.id_remote 
             ORDER BY i.reviewed_at DESC LIMIT 1
           ) ai ON TRUE
-          WHERE qi.id IS NOT NULL OR ai.id IS NOT NULL OR (
-            NOT COALESCE(a.is_late, FALSE) AND COALESCE(a.late_return_minutes, 0) = 0
-            AND NOT EXISTS (SELECT 1 FROM attendance_auto_incidents pending
-              WHERE pending.company_id = $1 AND pending.attendance_record_id = a.id_remote)
-          )
           UNION ALL
-          SELECT e.employee_code, e.full_name, 'INCIDENT',
+          SELECT e.employee_code, e.full_name, e.id_remote, qi.id,NULL::text, 'INCIDENT',
                  EXTRACT(EPOCH FROM (qi.incident_date::timestamp AT TIME ZONE 'America/Mexico_City')) * 1000,
                  qi.concept, qi.applied_value, qi.notes, qi.qualified_at,
-                 cat.name, e.category_id, e.site_id, FALSE, TRUE
+                 cat.name, e.category_id, e.site_id, FALSE, TRUE, 'qualified', NULL::text, NULL::int
           FROM qualified_incidents qi
           JOIN employees e ON e.id_remote = qi.employee_id AND e.company_id = qi.company_id
           LEFT JOIN categories cat ON cat.id = qi.category_id
           WHERE qi.company_id = $1 AND qi.attendance_record_id IS NULL
           UNION ALL
-          SELECT e.employee_code, e.full_name, 'INCIDENT',
+          SELECT e.employee_code, e.full_name, e.id_remote, NULL::uuid,NULL::text, 'INCIDENT',
                  EXTRACT(EPOCH FROM (ai.incident_date::timestamp AT TIME ZONE 'America/Mexico_City')) * 1000,
                  ai.concept, NULL, ai.notes, ai.reviewed_at,
-                 cat.name, e.category_id, e.site_id, FALSE, TRUE
+                 cat.name, e.category_id, e.site_id, FALSE, TRUE,
+                 CASE WHEN ai.status = 'reviewed' THEN 'qualified' ELSE 'pending' END, NULL::text, NULL::int
           FROM attendance_auto_incidents ai
           JOIN employees e ON e.id_remote = ai.employee_id AND e.company_id = ai.company_id
           LEFT JOIN categories cat ON cat.id = ai.category_id
-          WHERE ai.company_id = $1 AND ai.status = 'reviewed' AND ai.attendance_record_id IS NULL
+          WHERE ai.company_id = $1 AND ai.attendance_record_id IS NULL
             AND NOT EXISTS (SELECT 1 FROM qualified_incidents qi
               WHERE qi.company_id = ai.company_id AND qi.employee_id = ai.employee_id
                 AND qi.incident_date = ai.incident_date AND qi.attendance_record_id IS NULL
                 AND qi.concept = ai.concept)
         )
-        SELECT * FROM history h
-        WHERE ($2::text = '' OR (to_timestamp(h.occurred_at / 1000.0) AT TIME ZONE 'America/Mexico_City')::date >= NULLIF($2, '')::date)
+        SELECT h.*, (h.concept='Retardo' AND h.qualification_id IN (SELECT id FROM weekly_lates WHERE n%3=0)) AS weekly_absence_generated, EXISTS(SELECT 1 FROM attendance_records entry JOIN employees worker
+          ON worker.company_id=entry.company_id AND entry.employee_id IN (worker.id_local,worker.id_remote::text,worker.employee_code)
+          WHERE entry.company_id=$1 AND worker.employee_code=h.employee_code AND entry.event_type='CLOCK_IN'
+            AND (to_timestamp(entry.occurred_at/1000.0) AT TIME ZONE 'America/Mexico_City')::date=
+                (to_timestamp(h.occurred_at/1000.0) AT TIME ZONE 'America/Mexico_City')::date) AS has_clock_in
+        FROM history h
+        WHERE h.review_status <> 'pending'
+          AND ($2::text = '' OR (to_timestamp(h.occurred_at / 1000.0) AT TIME ZONE 'America/Mexico_City')::date >= NULLIF($2, '')::date)
           AND ($3::text = '' OR (to_timestamp(h.occurred_at / 1000.0) AT TIME ZONE 'America/Mexico_City')::date <= NULLIF($3, '')::date)
           AND ($4::text = '' OR h.employee_code = $4 OR h.full_name ILIKE '%' || $4 || '%')
           AND ($5::text = '' OR h.category_name = $5 OR h.category_id::text = $5)
           AND ($6::text = '' OR h.site_id::text = $6 OR EXISTS (SELECT 1 FROM sites st WHERE st.id = h.site_id AND st.name = $6))
           AND ($7::text = '' OR h.concept = $7)
           AND (NOT $8::boolean OR h.is_incident)
-        ORDER BY h.occurred_at DESC LIMIT 20000`, [companyId, from, to, employee, role, worksite, concept, onlyIncidents]);
-        res.json({ records: result.rows, count: result.rows.length });
+        ORDER BY h.occurred_at DESC`, [companyId, from, to, employee, role, worksite, concept, onlyIncidents]);
+        const employees = await client_1.default.query(`SELECT e.id_remote,e.employee_code,e.full_name,e.rfc,e.curp,e.nss,e.daily_salary,e.category_id,e.department,e.is_active,e.hire_date::text,
+ (SELECT COALESCE(json_agg(json_build_object('start_date',v.start_date::text,'end_date',v.end_date::text)),'[]') FROM employee_vacations v WHERE v.employee_id=e.id_remote AND v.company_id=e.company_id) AS vacation_periods,
+ (SELECT COALESCE(json_agg(json_build_object('entry_at',j.entry_at,'started_at',p.started_at,'ended_at',p.ended_at)),'[]') FROM employee_journeys j JOIN employee_journey_pauses p ON p.journey_id=j.id WHERE j.employee_id=e.id_remote) AS journey_pauses,
+ COALESCE(e.shift_type,c.shift_type,(SELECT string_agg(DISTINCT sc.shift_type,', ') FROM employee_day_categories dc JOIN categories sc ON sc.id=dc.category_id WHERE dc.employee_id=e.id_remote)) AS shift_type,
+        COALESCE((SELECT string_agg(DISTINCT CASE WHEN ew.work_mode='FOREIGN' THEN 'Teletrabajo / foráneo' ELSE st.name END,', ') FROM employee_work_sites ew LEFT JOIN sites st ON st.id=ew.site_id WHERE ew.employee_id=e.id_remote),(SELECT name FROM sites WHERE id=e.site_id)) AS worksite_name,
+        (SELECT json_agg(json_build_object('weekday',d.n,'category',row_to_json(sc),'workday',row_to_json(cw),'is_rest_day',EXISTS(SELECT 1 FROM category_rest_days rd WHERE rd.category_id=sc.id AND rd.weekday IN(d.n,CASE WHEN d.n=7 THEN 0 ELSE -1 END)))) FROM generate_series(1,7) d(n)
+         LEFT JOIN LATERAL (SELECT category_id FROM employee_day_categories WHERE employee_id=e.id_remote AND weekday=d.n LIMIT 1) dc ON TRUE
+         LEFT JOIN categories sc ON sc.id=COALESCE(dc.category_id,CASE WHEN NOT e.workdays_customized THEN e.category_id END)
+         LEFT JOIN category_workdays cw ON cw.category_id=sc.id AND cw.weekday=d.n) AS schedules,
+        COALESCE((SELECT json_agg(json_build_object('concept',v.concept,'value',v.value)) FROM category_incidence_values v WHERE v.category_id=e.category_id),'[]'::json) AS valuations
+        FROM employees e LEFT JOIN categories c ON c.id=e.category_id
+        WHERE e.company_id=$1
+        AND ($2::text='' OR e.employee_code=$2 OR e.full_name ILIKE '%'||$2||'%')
+        AND ($3::text='' OR c.name=$3 OR c.id::text=$3)
+        AND ($4::text='' OR e.site_id::text=$4 OR EXISTS(SELECT 1 FROM sites st WHERE st.id=e.site_id AND st.name=$4))
+        ORDER BY e.full_name`, [companyId, employee, role, worksite]);
+        const valuations = await client_1.default.query(`SELECT v.category_id,v.concept,v.value FROM category_incidence_values v
+        JOIN categories c ON c.id=v.category_id WHERE c.company_id=$1`, [companyId]);
+        const company = (await client_1.default.query('SELECT id,name,to_jsonb(companies) AS details FROM companies WHERE id=$1', [companyId])).rows[0];
+        const events = await client_1.default.query(`SELECT a.id_remote,a.id_local,a.event_type,a.occurred_at,a.break_kind,a.device_id,a.record_origin,e.employee_code
+        FROM attendance_records a JOIN employees e ON e.company_id=a.company_id AND a.employee_id IN(e.id_local,e.id_remote::text,e.employee_code)
+        WHERE a.company_id=$1 AND e.id_remote=ANY($4::uuid[])
+        AND ($2::text='' OR (to_timestamp(a.occurred_at/1000.0) AT TIME ZONE 'America/Mexico_City')::date>=date_trunc('week',NULLIF($2,'')::date)::date)
+        AND ($3::text='' OR (to_timestamp(a.occurred_at/1000.0) AT TIME ZONE 'America/Mexico_City')::date<=date_trunc('week',NULLIF($3,'')::date)::date+7)
+        ORDER BY a.occurred_at,a.id_remote`, [companyId, from, to, employees.rows.map(e => e.id_remote)]);
+        res.json({ records: result.rows, count: result.rows.length, employees: employees.rows, valuations: valuations.rows, events: events.rows, company, from, to, generated_at: new Date().toISOString() });
     }
     catch (error) {
         console.error('Error exportando historial:', error);
@@ -3112,6 +3203,8 @@ router.get('/companies/:companyId/attendance', user_auth_1.userAuthMiddleware, u
           a.company_id,
           a.site_id,
           a.created_at,
+          EXISTS(SELECT 1 FROM qualified_incidents oq WHERE oq.attendance_record_id=a.id_remote
+            AND oq.company_id=a.company_id AND oq.concept='Tiempo extraordinario') AS overtime_authorized,
 
           e.id_remote AS employee_id_remote,
           e.id_local AS employee_id_local,
@@ -3302,8 +3395,26 @@ router.get('/companies/:companyId/policies', user_auth_1.userAuthMiddleware, use
         return;
     }
     try {
-        const result = await client_1.default.query('SELECT id, title, text, created_at, updated_at FROM company_policies WHERE company_id=$1 ORDER BY created_at,id', [companyId]);
-        res.json(result.rows);
+        const result = await client_1.default.query("SELECT to_jsonb(p) AS policy FROM company_policies p WHERE company_id=$1 ORDER BY COALESCE(to_jsonb(p)->>'created_at',to_jsonb(p)->>'updated_at'),to_jsonb(p)->>'id'", [companyId]);
+        const rows = [];
+        for (const { policy } of result.rows) {
+            if (typeof policy.text === 'string') {
+                rows.push({ id: policy.id, title: policy.title || '', text: policy.text });
+                continue;
+            }
+            if (typeof policy.policy_text !== 'string' || !policy.policy_text.trim())
+                continue;
+            let stored;
+            try {
+                stored = JSON.parse(policy.policy_text);
+            }
+            catch { }
+            if (Array.isArray(stored))
+                rows.push(...stored.filter((p) => typeof p?.title === 'string' && typeof p?.text === 'string').map((p) => ({ title: p.title, text: p.text })));
+            else
+                rows.push({ title: 'Política', text: policy.policy_text });
+        }
+        res.json(rows);
     }
     catch (error) {
         console.error('Consultando políticas:', error);
@@ -3326,8 +3437,15 @@ router.put('/companies/:companyId/policies', user_auth_1.userAuthMiddleware, use
         await client.query('BEGIN');
         await client.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE', [companyId]);
         await client.query('DELETE FROM company_policies WHERE company_id=$1', [companyId]);
-        for (const p of rows) {
-            await client.query('INSERT INTO company_policies(company_id,title,text) VALUES ($1,$2,$3)', [companyId, p.title, p.text]);
+        const columns = await client.query("SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='company_policies'");
+        const names = new Set(columns.rows.map((column) => column.column_name));
+        if (names.has('title') && names.has('text')) {
+            for (const p of rows) {
+                await client.query("INSERT INTO company_policies(company_id,title,text,created_at) VALUES ($1,$2,$3,clock_timestamp())", [companyId, p.title, p.text]);
+            }
+        }
+        else if (rows.length) {
+            await client.query('INSERT INTO company_policies(company_id,policy_text) VALUES ($1,$2)', [companyId, JSON.stringify(rows.map((p) => ({ title: p.title, text: p.text })))]);
         }
         await client.query('COMMIT');
         res.json({ saved: true, count: rows.length });

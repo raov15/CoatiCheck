@@ -401,6 +401,7 @@ router.post(
       observations = null,
       latitude = null,
       longitude = null,
+      radius_m = 300,
     } = req.body ?? {};
 
     if (typeof name !== 'string' || !name.trim()) {
@@ -422,6 +423,7 @@ router.post(
       return;
     }
 
+    if (!Number.isFinite(Number(radius_m)) || Number(radius_m)<1 || Number(radius_m)>100000) {res.status(400).json({error:'Rango permitido entre 1 y 100000 metros'});return;}
     const lat =
       latitude === '' || latitude == null
         ? null
@@ -478,7 +480,7 @@ router.post(
          VALUES (
            $1, $2, $3, $4, $5, $6, $7,
            $8, $9, $10, $11, $12, $13,
-           $14, $15, $16, $17, 300, NOW()
+           $14, $15, $16, $17, $18, NOW()
          )
          RETURNING *`,
         [
@@ -499,6 +501,7 @@ router.post(
           observations,
           lat,
           lng,
+          Number(radius_m),
         ],
       );
 
@@ -1025,14 +1028,14 @@ async function processAutomaticAbsences(): Promise<void> {
              (NOW() AT TIME ZONE 'America/Mexico_City')::time AS local_time
     ), candidates AS (
       SELECT e.company_id,e.id_remote AS employee_id,
-             COALESCE(edc.category_id,e.category_id) AS category_id,
+             COALESCE(edc.category_id,CASE WHEN NOT e.workdays_customized THEN e.category_id END) AS category_id,
              dc.today AS incident_date,
              COALESCE(cw.start_time,c.start_time) AS start_time
       FROM employees e CROSS JOIN day_context dc
       LEFT JOIN employee_day_categories edc ON edc.employee_id=e.id_remote
         AND edc.weekday IN (EXTRACT(ISODOW FROM dc.today)::int,
           CASE WHEN EXTRACT(ISODOW FROM dc.today)::int=7 THEN 0 ELSE -1 END)
-      JOIN categories c ON c.id=COALESCE(edc.category_id,e.category_id)
+      JOIN categories c ON c.id=COALESCE(edc.category_id,CASE WHEN NOT e.workdays_customized THEN e.category_id END)
       JOIN category_workdays cw ON cw.category_id=c.id
         AND cw.weekday IN (EXTRACT(ISODOW FROM dc.today)::int,
           CASE WHEN EXTRACT(ISODOW FROM dc.today)::int=7 THEN 0 ELSE -1 END)
@@ -1640,6 +1643,8 @@ router.get(
       ? Math.min(Math.max(requestedLimit, 1), 5000)
       : 1000;
 
+    const offset=Number(req.query.offset??0);
+    if(!Number.isInteger(offset)||offset<0||offset>100000){res.status(400).json({error:'Paginación inválida'});return;}
     if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
       res.status(400).json({
         error: 'La fecha debe tener formato YYYY-MM-DD',
@@ -1670,9 +1675,10 @@ router.get(
         );
       }
 
-      values.push(limit);
+      values.push(limit+1);
 
-      const limitParam = `$${values.length}`;
+      const limitParam = '$' + values.length;
+      values.push(offset);const offsetParam='$' + values.length;
 
       const result = await pool.query(
   `
@@ -1721,17 +1727,19 @@ router.get(
 
   WHERE ${conditions.join('\n          AND ')}
 
-  ORDER BY lp.recorded_at ASC
+  ORDER BY lp.recorded_at ASC,lp.id ASC
 
-  LIMIT ${limitParam}
+  LIMIT ${limitParam} OFFSET ${offsetParam}
   `,
   values,
 );
       
 
       res.json({
-        records: result.rows,
-        count: result.rows.length,
+        records: result.rows.slice(0,limit),
+        count: Math.min(result.rows.length,limit),
+        has_more:result.rows.length>limit,
+        next_offset:offset+limit,
       });
     } catch (error) {
       console.error(
@@ -1778,8 +1786,10 @@ router.patch(
       observations = null,
       latitude = null,
       longitude = null,
+      radius_m = 300,
     } = req.body ?? {};
 
+    if (!Number.isFinite(Number(radius_m)) || Number(radius_m)<1 || Number(radius_m)>100000) {res.status(400).json({error:'Rango permitido entre 1 y 100000 metros'});return;}
     const lat =
       latitude === '' || latitude == null
         ? null
@@ -1828,7 +1838,7 @@ router.patch(
            observations=$14,
            latitude=$15,
            longitude=$16,
-           radius_m=300,
+           radius_m=$19,
            updated_at=NOW()
        WHERE id=$17
          AND company_id=$18
@@ -1852,6 +1862,7 @@ router.patch(
         lng,
         siteId,
         companyId,
+        Number(radius_m),
       ],
     );
 
@@ -2802,11 +2813,10 @@ router.put(
     }
 
     const categoryNumber =
-      Number(category_number);
+      category_number == null || category_number === '' ? null : Number(category_number);
 
     if (
-      !Number.isInteger(categoryNumber) ||
-      categoryNumber < 1
+      categoryNumber !== null && (!Number.isInteger(categoryNumber) || categoryNumber < 1)
     ) {
       res.status(400).json({
         error:
@@ -2840,8 +2850,7 @@ router.put(
         dayCategoryNumbers.set(weekday, number);
       }
       const siteDays = new Set(work_sites_by_day.map((x: any) => Number(x?.weekday)));
-      if (siteDays.size !== dayCategoryNumbers.size ||
-          [...siteDays].some(day => !dayCategoryNumbers.has(day))) {
+      if ([...dayCategoryNumbers.keys()].some(day => !Number.isInteger(day) || day < 1 || day > 7)) {
         res.status(400).json({ error: 'Cada día con centro debe tener una categoría' });
         return;
       }
@@ -2865,7 +2874,7 @@ router.put(
           ],
         );
 
-      if (!categoryResult.rows[0]) {
+      if (categoryNumber !== null && !categoryResult.rows[0]) {
         await client.query('ROLLBACK');
 
         res.status(404).json({
@@ -2921,7 +2930,7 @@ router.put(
              hire_date,
              daily_salary`,
           [
-            categoryResult.rows[0].id,
+            categoryResult.rows[0]?.id ?? null,
             hire_date || null,
             phone || null,
             first_name ?? null,
@@ -3553,7 +3562,7 @@ router.post(
     let appliedValue = 0;
 if (concept === 'Historial' || concept === 'Salida autorizada' ||
     concept === 'Permiso médico justificado' || concept === 'Falta justificada') {
-  // Registro individual sin sanción.
+  // Registro administrativo sin sanción.
   appliedValue = 0;
 } else if (
   concept === 'Tiempo extraordinario'
@@ -4203,11 +4212,14 @@ router.get(
         ORDER BY h.occurred_at DESC`,
         [companyId, from, to, employee, role, worksite, concept, onlyIncidents],
       );
-      const employees=await pool.query(`SELECT e.id_remote,e.employee_code,e.full_name,e.rfc,e.curp,e.nss,e.daily_salary,e.category_id,e.department,COALESCE(e.shift_type,c.shift_type,(SELECT string_agg(DISTINCT sc.shift_type,', ') FROM employee_day_categories dc JOIN categories sc ON sc.id=dc.category_id WHERE dc.employee_id=e.id_remote)) AS shift_type,
-        COALESCE((SELECT string_agg(DISTINCT CASE WHEN ew.work_mode='FOREIGN' THEN 'Foráneo' ELSE st.name END,', ') FROM employee_work_sites ew LEFT JOIN sites st ON st.id=ew.site_id WHERE ew.employee_id=e.id_remote),(SELECT name FROM sites WHERE id=e.site_id)) AS worksite_name,
-        (SELECT json_agg(json_build_object('weekday',d.n,'category',row_to_json(sc),'workday',row_to_json(cw))) FROM generate_series(1,7) d(n)
+      const employees=await pool.query(`SELECT e.id_remote,e.employee_code,e.full_name,e.rfc,e.curp,e.nss,e.daily_salary,e.category_id,e.department,e.is_active,e.hire_date::text,
+ (SELECT COALESCE(json_agg(json_build_object('start_date',v.start_date::text,'end_date',v.end_date::text)),'[]') FROM employee_vacations v WHERE v.employee_id=e.id_remote AND v.company_id=e.company_id) AS vacation_periods,
+ (SELECT COALESCE(json_agg(json_build_object('entry_at',j.entry_at,'started_at',p.started_at,'ended_at',p.ended_at)),'[]') FROM employee_journeys j JOIN employee_journey_pauses p ON p.journey_id=j.id WHERE j.employee_id=e.id_remote) AS journey_pauses,
+ COALESCE(e.shift_type,c.shift_type,(SELECT string_agg(DISTINCT sc.shift_type,', ') FROM employee_day_categories dc JOIN categories sc ON sc.id=dc.category_id WHERE dc.employee_id=e.id_remote)) AS shift_type,
+        COALESCE((SELECT string_agg(DISTINCT CASE WHEN ew.work_mode='FOREIGN' THEN 'Teletrabajo / foráneo' ELSE st.name END,', ') FROM employee_work_sites ew LEFT JOIN sites st ON st.id=ew.site_id WHERE ew.employee_id=e.id_remote),(SELECT name FROM sites WHERE id=e.site_id)) AS worksite_name,
+        (SELECT json_agg(json_build_object('weekday',d.n,'category',row_to_json(sc),'workday',row_to_json(cw),'is_rest_day',EXISTS(SELECT 1 FROM category_rest_days rd WHERE rd.category_id=sc.id AND rd.weekday IN(d.n,CASE WHEN d.n=7 THEN 0 ELSE -1 END)))) FROM generate_series(1,7) d(n)
          LEFT JOIN LATERAL (SELECT category_id FROM employee_day_categories WHERE employee_id=e.id_remote AND weekday=d.n LIMIT 1) dc ON TRUE
-         LEFT JOIN categories sc ON sc.id=COALESCE(dc.category_id,e.category_id)
+         LEFT JOIN categories sc ON sc.id=COALESCE(dc.category_id,CASE WHEN NOT e.workdays_customized THEN e.category_id END)
          LEFT JOIN category_workdays cw ON cw.category_id=sc.id AND cw.weekday=d.n) AS schedules,
         COALESCE((SELECT json_agg(json_build_object('concept',v.concept,'value',v.value)) FROM category_incidence_values v WHERE v.category_id=e.category_id),'[]'::json) AS valuations
         FROM employees e LEFT JOIN categories c ON c.id=e.category_id

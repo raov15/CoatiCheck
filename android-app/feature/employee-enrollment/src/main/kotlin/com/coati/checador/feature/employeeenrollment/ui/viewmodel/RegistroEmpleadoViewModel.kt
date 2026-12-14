@@ -37,6 +37,7 @@ import javax.inject.Inject
 class RegistroEmpleadoViewModel @Inject constructor(
     private val registrarEmpleadoUseCase: RegistrarEmpleadoUseCase,
     private val appSettingDao: AppSettingDao,
+    private val deviceDao: com.coati.checador.core.database.dao.DeviceDao,
     private val apiServiceFactory: CoatiApiServiceFactory,
     private val verificarIdentidadUseCase: VerificarIdentidadUseCase
 ) : ViewModel() {
@@ -44,7 +45,22 @@ class RegistroEmpleadoViewModel @Inject constructor(
     private val _estado = MutableStateFlow(EstadoRegistro())
     val estado: StateFlow<EstadoRegistro> = _estado.asStateFlow()
 
-    init { cargarCargos() }
+    private var assignedProfile: com.coati.checador.core.network.dto.PersonalEmployeeProfile? = null
+    init { cargarCargos(); cargarPerfil() }
+    private fun cargarPerfil() {
+        viewModelScope.launch {
+            _estado.update { it.copy(cargando=true) }
+            try {
+                val token = appSettingDao.getValue(AppSettingEntity.KEY_AUTH_TOKEN).orEmpty()
+                val url = appSettingDao.getValue(AppSettingEntity.KEY_API_BASE_URL)
+                val profile = apiServiceFactory.create(url).getEmployeeProfile("Bearer " + token)
+                assignedProfile = profile
+                _estado.update { it.copy(nombre=profile.first_name.orEmpty(),apellidoPaterno=profile.last_name_paternal.orEmpty(),apellidoMaterno=profile.last_name_maternal.orEmpty(),rfc=profile.rfc.orEmpty(),curp=profile.curp.orEmpty(),nss=profile.nss.orEmpty(),departamento=profile.department.orEmpty(),codigoEmpleado=profile.employee_code,perfilListo=true,cargando=false) }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (e: Exception) { _estado.update { it.copy(cargando=false,errorGeneral="No se pudo cargar tu perfil. Revisa tu conexión o pide a tu empresa verificar el código.") } }
+        }
+    }
+
     fun cargarCargos() {
         viewModelScope.launch {
             val cached = appSettingDao.getValue("nexora.positions").orEmpty().split('\n').filter { it.isNotBlank() }
@@ -246,6 +262,7 @@ class RegistroEmpleadoViewModel @Inject constructor(
      */
     fun guardarRegistro() {
         val estadoActual = _estado.value
+        if(!estadoActual.perfilListo || estadoActual.cargando) return
         if (estadoActual.departamento !in estadoActual.cargosDisponibles) {
             _estado.update { it.copy(errorDepartamento="Selecciona un cargo activo del catálogo") }; return
         }
@@ -299,8 +316,9 @@ class RegistroEmpleadoViewModel @Inject constructor(
              * esos campos a Empleado.kt, EmployeeEntity.kt y EmployeeDto.kt.
              */
             val empleado = Empleado(
-                idLocal = UUID.randomUUID().toString(),
-                codigoEmpleado = "AUTO",
+                idLocal = assignedProfile!!.id_local,
+                idRemoto = assignedProfile!!.id_remote,
+                codigoEmpleado = assignedProfile!!.employee_code,
 
                 nombre = estadoActual.nombre.trim(),
                 apellidoPaterno = estadoActual.apellidoPaterno.trim(),
@@ -324,6 +342,22 @@ class RegistroEmpleadoViewModel @Inject constructor(
                 estadoSync = SyncStatus.PENDING
             )
 
+            val token = appSettingDao.getValue(AppSettingEntity.KEY_AUTH_TOKEN).orEmpty()
+            val url = appSettingDao.getValue(AppSettingEntity.KEY_API_BASE_URL)
+            try {
+                val original = estadoActual.bitmapRostro!!
+                val largest = maxOf(original.width, original.height)
+                val resized = if(largest > 720) {
+                    val ratio=720f/largest
+                    Bitmap.createScaledBitmap(original,(original.width*ratio).toInt().coerceAtLeast(1),(original.height*ratio).toInt().coerceAtLeast(1),true)
+                } else original
+                val bytes=java.io.ByteArrayOutputStream()
+                if(!resized.compress(Bitmap.CompressFormat.JPEG,82,bytes)) throw IllegalStateException("No se pudo preparar la foto")
+                val photo=android.util.Base64.encodeToString(bytes.toByteArray(),android.util.Base64.NO_WRAP)
+                apiServiceFactory.create(url).saveEmployeeProfile("Bearer " + token, mapOf("first_name" to estadoActual.nombre.trim(), "last_name_paternal" to estadoActual.apellidoPaterno.trim(), "last_name_maternal" to estadoActual.apellidoMaterno.trim(), "rfc" to estadoActual.rfc.trim(), "curp" to estadoActual.curp.trim(), "nss" to estadoActual.nss.trim(), "department" to estadoActual.departamento.trim(), "photo_base64" to photo))
+                deviceDao.getCurrent()?.let { deviceDao.updateDeviceName(it.idLocal,"Teléfono "+estadoActual.nombre.trim()) }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch(e: Exception) { _estado.update { it.copy(cargando=false,errorGeneral="No se pudo guardar tu perfil. Revisa los datos y tu conexión e intenta nuevamente.") }; return@launch }
             when (val resultado = registrarEmpleadoUseCase(empleado, estadoActual.bitmapRostro!!)) {
                 is Result.Success -> {
                     Timber.i("RegistroEmpleadoViewModel: empleado registrado exitosamente")
@@ -388,10 +422,7 @@ class RegistroEmpleadoViewModel @Inject constructor(
                 .uppercase()
                 .trim()
 
-        if (rfcLimpio.isBlank()) {
-            errores["rfc"] =
-                "El RFC es requerido"
-        } else if (rfcLimpio.length !in 12..13) {
+        if (rfcLimpio.isNotBlank() && rfcLimpio.length !in 12..13) {
             errores["rfc"] =
                 "El RFC debe tener 12 o 13 caracteres"
         }
@@ -401,10 +432,7 @@ class RegistroEmpleadoViewModel @Inject constructor(
                 .uppercase()
                 .trim()
 
-        if (curpLimpia.isBlank()) {
-            errores["curp"] =
-                "La CURP es requerida"
-        } else if (curpLimpia.length != 18) {
+        if (curpLimpia.isNotBlank() && curpLimpia.length != 18) {
             errores["curp"] =
                 "La CURP debe tener 18 caracteres"
         }
@@ -413,10 +441,7 @@ class RegistroEmpleadoViewModel @Inject constructor(
             estado.nss
                 .filter { it.isDigit() }
 
-        if (nssLimpio.isBlank()) {
-            errores["nss"] =
-                "El NSS es requerido"
-        } else if (nssLimpio.length != 11) {
+        if (nssLimpio.isNotBlank() && nssLimpio.length != 11) {
             errores["nss"] =
                 "El NSS debe tener 11 dígitos"
         }
@@ -446,6 +471,7 @@ data class EstadoRegistro(
 
     // ─── Datos personales ────────────────────────────────────────────────────
     val cargosDisponibles: List<String> = emptyList(),
+    val perfilListo: Boolean = false,
     val nombre: String = "",
     val apellidoPaterno: String = "",
     val apellidoMaterno: String = "",

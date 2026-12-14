@@ -75,7 +75,7 @@ class RegistrarEmpleadoUseCase @Inject constructor(
                 )
             }
 
-        if (empleadosActivos >= 1) {
+        if (empleadosActivos >= 1 && employeeDao.findById(empleado.idLocal) == null) {
 
             Timber.w(
                 "RegistrarEmpleadoUseCase: " +
@@ -158,7 +158,7 @@ class RegistrarEmpleadoUseCase @Inject constructor(
                     )
                 }
 
-            if (codigoExiste) {
+            if (codigoExiste && employeeDao.findById(empleado.idLocal)?.employeeCode != empleado.codigoEmpleado) {
 
                 Timber.w(
                     "RegistrarEmpleadoUseCase: código duplicado " +
@@ -202,36 +202,36 @@ class RegistrarEmpleadoUseCase @Inject constructor(
             )
         }
 
-        if (empleado.rfc.isBlank()) {
+        if (empleado.rfc.isNotBlank() && empleado.rfc.trim().length !in 12..13) {
 
             return Result.Error(
                 exception = IllegalArgumentException(
-                    "RFC requerido"
+                    "RFC inválido"
                 ),
                 message =
-                    "El RFC es requerido."
+                    "Revisa el RFC o déjalo vacío."
             )
         }
 
-        if (empleado.curp.isBlank()) {
+        if (empleado.curp.isNotBlank() && empleado.curp.trim().length != 18) {
 
             return Result.Error(
                 exception = IllegalArgumentException(
-                    "CURP requerida"
+                    "CURP inválida"
                 ),
                 message =
-                    "La CURP es requerida."
+                    "Revisa la CURP o déjala vacía."
             )
         }
 
-        if (empleado.nss.isBlank()) {
+        if (empleado.nss.isNotBlank() && !empleado.nss.matches(Regex("\\d{11}"))) {
 
             return Result.Error(
                 exception = IllegalArgumentException(
-                    "NSS requerido"
+                    "NSS inválido"
                 ),
                 message =
-                    "El NSS es requerido."
+                    "El NSS debe tener 11 dígitos o quedar vacío."
             )
         }
 

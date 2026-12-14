@@ -64,6 +64,7 @@ router.post('/sync', auth_1.authMiddleware, async (req, res) => {
             id_remote,
             id_local,
             device_name,
+            employee_id, personal_enrollment,
             company_id,
             site_id
           FROM devices
@@ -120,13 +121,21 @@ router.post('/sync', auth_1.authMiddleware, async (req, res) => {
                 ?.trim()
                 .toUpperCase() ||
                 null;
+            if (device.personal_enrollment) {
+                const assigned = (await client_1.default.query('SELECT id_local,department FROM employees WHERE id_remote=$1 AND company_id=$2', [device.employee_id, device.company_id])).rows[0];
+                if (!assigned || assigned.id_local !== id_local) {
+                    errors.push({ id_local, error: 'Solo puedes sincronizar tu propio perfil' });
+                    continue;
+                }
+                employee.department = assigned.department;
+            }
             const normalizedNss = nss
                 ?.trim() ||
                 null;
             /*
              * department es únicamente el CARGO.
              */
-            const normalizedDepartment = department
+            const normalizedDepartment = (device.personal_enrollment ? employee.department : department)
                 ?.trim() ||
                 null;
             /* =================================================
@@ -509,6 +518,7 @@ router.get('/work-assignments', auth_1.authMiddleware, async (req, res) => {
           SELECT
             e.id_remote AS employee_id_remote,
             e.id_local AS employee_id_local,
+            e.department,
             e.employee_code,
             ews.weekday,
             ews.work_mode,
@@ -532,7 +542,16 @@ router.get('/work-assignments', auth_1.authMiddleware, async (req, res) => {
             e.employee_code,
             ews.weekday
         `, [device.company_id]);
+        const profiles = await client_1.default.query('SELECT id_local,department FROM employees WHERE company_id=$1 AND is_active', [device.company_id]);
         res.status(200).json({
+            departments: Object.fromEntries(profiles.rows.filter(r => r.department).map(r => [r.id_local, r.department])),
+            exit_policies: (await client_1.default.query(`SELECT e.id_local AS employee_id_local,d.n AS weekday,c.overtime_allowed,
+ COALESCE(NULLIF(cw.start_time,''),c.start_time) AS start_time,COALESCE(NULLIF(cw.end_time,''),c.end_time) AS end_time
+ FROM employees e CROSS JOIN generate_series(1,7) d(n)
+ LEFT JOIN employee_day_categories dc ON dc.employee_id=e.id_remote AND dc.weekday=d.n
+ JOIN categories c ON c.id=COALESCE(dc.category_id,CASE WHEN NOT e.workdays_customized THEN e.category_id END)
+ JOIN category_workdays cw ON cw.category_id=c.id AND cw.weekday=d.n AND cw.is_workday
+ WHERE e.company_id=$1 AND e.is_active`, [device.company_id])).rows,
             assignments: result.rows,
         });
     }

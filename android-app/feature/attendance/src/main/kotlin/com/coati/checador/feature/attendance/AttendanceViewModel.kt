@@ -362,7 +362,11 @@ class AttendanceViewModel @Inject constructor(
     // GUARDAR ASISTENCIA
     // =========================================================
 
-    fun refreshExitClosure() { viewModelScope.launch { val id=_state.value.selectedEmployeeId;val closed=id!=null&&ExitReminderScheduler.refresh(context,attendanceRecordDao,appSettingDao,id);_state.update { if(it.selectedEmployeeId==id)it.copy(autoClosed=closed) else it } } }
+    private suspend fun updateJourneyDeadline() {
+        try { ExitReminderScheduler.syncDeadlines(appSettingDao,apiServiceFactory) }
+        catch(error:Exception) { Timber.w(error,"No se pudo actualizar la hora de salida por pausas") }
+    }
+    fun refreshExitClosure() { viewModelScope.launch { updateJourneyDeadline();val id=_state.value.selectedEmployeeId;val closed=id!=null&&ExitReminderScheduler.refresh(context,attendanceRecordDao,appSettingDao,id);_state.update { if(it.selectedEmployeeId==id)it.copy(autoClosed=closed) else it } } }
     fun saveAttendance() {
 
         if (_state.value.isSaving) {
@@ -431,6 +435,7 @@ class AttendanceViewModel @Inject constructor(
                     today.atStartOfDay(zone).toInstant().toEpochMilli(),
                     today.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1
                 ).sortedBy { it.occurredAt }
+                updateJourneyDeadline()
                 val autoClosed=ExitReminderScheduler.refresh(context,attendanceRecordDao,appSettingDao,employeeId)
                 if(autoClosed)throw IllegalStateException("Jornada cerrada automáticamente: no marcó salida dentro de la hora posterior a su horario.")
                 val allowed = eventType in allowedAttendanceEvents(dailyRecords.map { it.eventType })

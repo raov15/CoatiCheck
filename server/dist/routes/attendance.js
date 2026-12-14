@@ -3,10 +3,39 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+const break_policy_1 = require("../services/break-policy");
 const express_1 = require("express");
 const client_1 = __importDefault(require("../db/client"));
 const auth_1 = require("../middleware/auth");
 const router = (0, express_1.Router)();
+async function attendanceMetadata(companyId, ids) {
+    if (!ids.length)
+        return [];
+    const result = await client_1.default.query(`SELECT a.id_local,a.id_remote,a.break_kind,
+    CASE WHEN a.event_type IN ('MEAL_START','MEAL_END') THEN (
+      SELECT COUNT(*)::int FROM attendance_records b WHERE b.company_id=a.company_id AND b.employee_id=a.employee_id
+        AND b.event_type='MEAL_START' AND b.break_kind IS NOT DISTINCT FROM a.break_kind
+        AND (to_timestamp(b.occurred_at/1000.0) AT TIME ZONE 'America/Mexico_City')::date=
+            (to_timestamp(a.occurred_at/1000.0) AT TIME ZONE 'America/Mexico_City')::date
+        AND b.occurred_at<=a.occurred_at
+    ) ELSE NULL END AS break_number
+    FROM attendance_records a WHERE a.company_id=$1 AND a.id_local=ANY($2::text[])`, [companyId, ids]);
+    return result.rows;
+}
+router.post('/metadata', auth_1.authMiddleware, async (req, res) => {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.filter((x) => typeof x === 'string').slice(0, 500) : [];
+    try {
+        const device = await client_1.default.query('SELECT company_id FROM devices WHERE id_remote=$1', [req.deviceId]);
+        if (!device.rows[0]?.company_id) {
+            res.status(403).json({ error: 'Dispositivo sin empresa' });
+            return;
+        }
+        res.json(await attendanceMetadata(device.rows[0].company_id, ids));
+    }
+    catch (error) {
+        res.status(500).json({ error: 'No se pudo actualizar el tipo de pausa' });
+    }
+});
 const VALID_EVENTS = new Set([
     'CLOCK_IN',
     'CLOCK_OUT',
@@ -201,7 +230,7 @@ router.post('/sync', auth_1.authMiddleware, async (req, res) => {
                     continue;
                 }
                 const day = mexicoDay(occurredAt);
-                const eventsToday = await client_1.default.query(`SELECT event_type, occurred_at FROM attendance_records
+                const eventsToday = await client_1.default.query(`SELECT event_type, occurred_at, break_kind FROM attendance_records
              WHERE company_id=$1 AND employee_id=$2
                AND (to_timestamp(occurred_at / 1000.0) AT TIME ZONE 'America/Mexico_City')::date=$3::date
              ORDER BY occurred_at ASC`, [device.company_id, employee.id_local, day]);
@@ -212,50 +241,32 @@ router.post('/sync', auth_1.authMiddleware, async (req, res) => {
                     : last === 'CLOCK_IN' || last === 'MEAL_END'
                         ? (normalizedEvent === 'MEAL_START' || normalizedEvent === 'CLOCK_OUT')
                         : last === 'MEAL_START' ? normalizedEvent === 'MEAL_END' : false;
-                if (!allowed || futureEvents) {
+                if ((!allowed || futureEvents) && !['MEAL_START', 'MEAL_END'].includes(normalizedEvent)) {
                     errors.push({ id_local: idLocal, error: 'Movimiento fuera de secuencia o fecha; sincroniza la jornada en orden' });
                     continue;
                 }
-                // La app mantiene los eventos MEAL_*; el servidor determina comida/descanso.
-                const scheduleResult = await client_1.default.query(`SELECT c.meal_start_time,c.meal_end_time,c.rest_start_time,
+                const scheduleResult = await client_1.default.query(`SELECT c.id AS category_id,c.meal_start_time,c.meal_end_time,c.rest_start_time,
                     c.rest_duration_minutes,c.meal_duration_minutes
-             FROM categories c WHERE c.id=$1 AND c.company_id=$2 LIMIT 1`, [employee.category_id, device.company_id]);
+             FROM employees e LEFT JOIN LATERAL (
+               SELECT dc.category_id FROM employee_day_categories dc
+               WHERE dc.employee_id=e.id_remote AND dc.weekday=$3 LIMIT 1
+             ) daily ON TRUE
+             JOIN categories c ON c.id=COALESCE(daily.category_id,e.category_id)
+             WHERE e.id_remote=$1 AND e.company_id=$2 LIMIT 1`, [employee.id_remote, device.company_id, weekday]);
                 const schedule = scheduleResult.rows[0] ?? {};
                 let breakKind = null;
                 let lateReturnMinutes = 0;
+                const breakIssues = [];
                 if (normalizedEvent === 'MEAL_START' || normalizedEvent === 'MEAL_END') {
-                    const today = mexicoDay(occurredAt);
-                    const previousBreak = await client_1.default.query(`SELECT break_kind FROM attendance_records
-               WHERE company_id=$1 AND employee_id=$2 AND event_type='MEAL_START'
-                 AND to_char(to_timestamp(occurred_at/1000.0) AT TIME ZONE 'America/Mexico_City','YYYY-MM-DD')=$3
-               ORDER BY occurred_at DESC LIMIT 1`, [device.company_id, employee.id_local, today]);
-                    if (normalizedEvent === 'MEAL_END' && previousBreak.rows[0]?.break_kind) {
-                        breakKind = previousBreak.rows[0].break_kind;
-                    }
-                    else {
-                        const nowMin = minuteOfDay(occurredAt);
-                        const meal = timeMinutes(schedule.meal_start_time);
-                        const rest = timeMinutes(schedule.rest_start_time);
-                        if (meal !== null && rest !== null)
-                            breakKind = Math.abs(nowMin - meal) <= Math.abs(nowMin - rest) ? 'MEAL' : 'REST';
-                        else
-                            breakKind = meal !== null ? 'MEAL' : rest !== null ? 'REST' : null;
-                        if (normalizedEvent === 'MEAL_START' && breakKind) {
-                            const start = breakKind === 'MEAL' ? meal : rest;
-                            if (start !== null && nowMin < start) {
-                                errors.push({ id_local: idLocal, error: 'Aún no comienza el horario de comida/descanso' });
-                                continue;
-                            }
-                        }
-                    }
-                    if (normalizedEvent === 'MEAL_END' && breakKind) {
-                        const start = breakKind === 'MEAL' ? timeMinutes(schedule.meal_start_time) : timeMinutes(schedule.rest_start_time);
-                        const configuredEnd = breakKind === 'MEAL' ? timeMinutes(schedule.meal_end_time) : null;
-                        const duration = Number(breakKind === 'MEAL' ? schedule.meal_duration_minutes : schedule.rest_duration_minutes) || 0;
-                        const expected = configuredEnd ?? (start === null ? null : start + duration);
-                        if (expected !== null)
-                            lateReturnMinutes = Math.max(0, minuteOfDay(occurredAt) - expected - 10);
-                    }
+                    const departures = events.filter((r) => r.event_type === 'MEAL_START');
+                    const previous = last === 'MEAL_START' ? departures[departures.length - 1]?.break_kind : null;
+                    const classified = (0, break_policy_1.classifyBreak)(schedule, minuteOfDay(occurredAt), normalizedEvent === 'MEAL_END', departures.map((r) => r.break_kind).filter(Boolean), previous);
+                    breakKind = classified.kind;
+                    lateReturnMinutes = classified.late;
+                    if (classified.issue)
+                        breakIssues.push(classified.issue);
+                    if (!allowed)
+                        breakIssues.push('Marca de pausa fuera de secuencia; requiere revisión del administrador');
                 }
                 const latitude = nullableNumber(record.latitude);
                 const longitude = nullableNumber(record.longitude);
@@ -272,6 +283,7 @@ router.post('/sync', auth_1.authMiddleware, async (req, res) => {
                 }
                 const result = await client_1.default.query(`
             INSERT INTO attendance_records (
+              record_origin,
               id_local,
               employee_id,
               event_type,
@@ -287,7 +299,7 @@ router.post('/sync', auth_1.authMiddleware, async (req, res) => {
               break_kind,
               late_return_minutes
             )
-            VALUES (
+            VALUES ('MOBILE',
               $1, $2, $3, $4, $5, $6,
               $7, $8, $9, $10, $11, $12, $13, $14
             )
@@ -323,12 +335,11 @@ router.post('/sync', auth_1.authMiddleware, async (req, res) => {
                     breakKind,
                     lateReturnMinutes,
                 ]);
-                if (lateReturnMinutes > 0) {
+                if (breakIssues.length) {
                     await client_1.default.query(`INSERT INTO attendance_auto_incidents
-                 (company_id,employee_id,category_id,attendance_record_id,incident_date,concept,origin,notes)
-               VALUES ($1,$2,$3,$4,$5::date,'Retardo','BREAK_RETURN',$6)
-               ON CONFLICT DO NOTHING`, [device.company_id, employee.id_remote, employee.category_id, result.rows[0].id_remote,
-                        mexicoDay(occurredAt), `Regreso de ${breakKind === 'REST' ? 'descanso' : 'comida'}: ${lateReturnMinutes} minuto(s) después de la tolerancia`]);
+                (company_id,employee_id,category_id,attendance_record_id,incident_date,concept,origin,notes)
+               VALUES ($1,$2,$3,$4,$5::date,'Incidencia','BREAK_SCHEDULE',$6) ON CONFLICT DO NOTHING`, [device.company_id, employee.id_remote, schedule.category_id ?? employee.category_id,
+                        result.rows[0].id_remote, mexicoDay(occurredAt), breakIssues.join('. ')]);
                 }
                 synced.push({
                     id_local: idLocal,
@@ -345,7 +356,33 @@ router.post('/sync', auth_1.authMiddleware, async (req, res) => {
                 });
             }
         }
-        res.status(200).json({ synced, errors });
+        try {
+            await (0, break_policy_1.processMissingBreaks)();
+        }
+        catch (error) {
+            console.error('No se pudieron reconciliar las pausas pendientes:', error);
+        }
+        // Un HTTP 200 puede contener rechazos individuales: hacerlos visibles en Docker.
+        console.log('Asistencia: resultado de sincronización', JSON.stringify({
+            device_id: req.deviceId,
+            company_id: device.company_id,
+            recibidos: records.length,
+            confirmados: synced.length,
+            rechazados: errors.length,
+        }));
+        for (const rejected of errors) {
+            const original = records.find((item) => String(item?.id_local ?? '').trim() === rejected.id_local);
+            console.warn('Asistencia rechazada:', JSON.stringify({
+                id_local: rejected.id_local,
+                employee_id: original?.employee_id,
+                event_type: original?.event_type,
+                occurred_at: original?.occurred_at,
+                motivo: rejected.error,
+            }));
+        }
+        const metadata = await attendanceMetadata(device.company_id, synced.map(r => r.id_local));
+        const enriched = synced.map(r => ({ ...r, ...metadata.find(m => m.id_local === r.id_local) }));
+        res.status(200).json({ synced: enriched, errors });
     }
     catch (error) {
         console.error('Error verificando dispositivo:', error);

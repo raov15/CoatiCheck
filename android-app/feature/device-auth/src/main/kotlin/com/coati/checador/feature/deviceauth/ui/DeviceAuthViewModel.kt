@@ -20,6 +20,10 @@ import javax.inject.Inject
 class DeviceAuthViewModel @Inject constructor(
     private val observeDevice: ObserveDeviceUseCase,
     private val registerDevice: RegisterDeviceUseCase,
+    private val employeeDao: com.coati.checador.core.database.dao.EmployeeDao,
+    private val appSettings: com.coati.checador.core.database.dao.AppSettingDao,
+    private val apiFactory: com.coati.checador.core.network.CoatiApiServiceFactory,
+    private val faceDao: com.coati.checador.core.database.dao.EmployeeFaceProfileDao,
     private val verifyToken: VerifyDeviceTokenUseCase
 ) : ViewModel() {
 
@@ -30,6 +34,20 @@ class DeviceAuthViewModel @Inject constructor(
         viewModelScope.launch {
             observeDevice().collect { device ->
                 _state.update { it.copy(device = device) }
+                if (device?.isRegistered == true && !_state.value.isLoading) {
+                    val workers = employeeDao.getAllActive()
+                    val ready = workers.any { faceDao.countActiveByEmployee(it.idLocal) > 0 }
+                    if(ready) _state.update { it.copy(destination="attendance") }
+                    else {
+                        try {
+                            val token=appSettings.getValue(com.coati.checador.core.database.entity.AppSettingEntity.KEY_AUTH_TOKEN).orEmpty()
+                            val url=appSettings.getValue(com.coati.checador.core.database.entity.AppSettingEntity.KEY_API_BASE_URL)
+                            apiFactory.create(url).getEmployeeProfile("Bearer "+token)
+                            _state.update { it.copy(destination="registro_empleado") }
+                        } catch(cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                        catch(e: Exception) { _state.update { it.copy(errorMessage="Ingresa tu código personal para completar la vinculación.") } }
+                    }
+                }
             }
         }
     }
@@ -48,6 +66,8 @@ class DeviceAuthViewModel @Inject constructor(
 
     fun enroll() {
         val current = _state.value
+        if(current.isLoading) return
+        if (!current.enrollmentCode.trim().uppercase().startsWith("NX-")) { _state.update { it.copy(errorMessage="Pide a tu empresa tu código personal de enrolamiento") }; return }
         if (current.enrollmentCode.isBlank()) {
             _state.update { it.copy(errorMessage = "El código de enrolamiento es obligatorio") }
             return
@@ -55,8 +75,8 @@ class DeviceAuthViewModel @Inject constructor(
         viewModelScope.launch {
             _state.update { it.copy(isLoading = true, successMessage = null, errorMessage = null) }
             val fingerprint = android.os.Build.FINGERPRINT.take(64).ifBlank { android.os.Build.MODEL }
-            when (val result = registerDevice.enroll(current.deviceName, fingerprint, current.enrollmentCode, current.apiBaseUrl)) {
-                is Result.Success -> _state.update { it.copy(isLoading = false, device = result.data, successMessage = "Celular asociado a la empresa") }
+            when (val result = registerDevice.enroll(android.os.Build.MODEL, fingerprint, current.enrollmentCode.trim(), DEFAULT_SERVER_URL)) {
+                is Result.Success -> _state.update { it.copy(isLoading = false, device = result.data, successMessage = "Celular vinculado", destination = "registro_empleado") }
                 is Result.Error -> _state.update { it.copy(isLoading = false, errorMessage = result.message ?: "No se pudo asociar el celular") }
                 is Result.Loading -> Unit
             }
@@ -125,6 +145,7 @@ class DeviceAuthViewModel @Inject constructor(
 }
 
 data class DeviceAuthUiState(
+    val destination: String? = null,
     val isLoading: Boolean = false,
     val device: Device? = null,
     val deviceName: String = "",

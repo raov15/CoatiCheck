@@ -122,6 +122,7 @@ router.post(
             id_remote,
             id_local,
             device_name,
+            employee_id, personal_enrollment,
             company_id,
             site_id
           FROM devices
@@ -237,6 +238,11 @@ router.post(
             .toUpperCase() ||
           null;
 
+        if(device.personal_enrollment){
+          const assigned=(await pool.query('SELECT id_local,department FROM employees WHERE id_remote=$1 AND company_id=$2',[device.employee_id,device.company_id])).rows[0];
+          if(!assigned||assigned.id_local!==id_local){errors.push({id_local,error:'Solo puedes sincronizar tu propio perfil'});continue;}
+          employee.department=assigned.department;
+        }
         const normalizedNss =
           nss
             ?.trim() ||
@@ -246,7 +252,7 @@ router.post(
          * department es únicamente el CARGO.
          */
         const normalizedDepartment =
-          department
+          (device.personal_enrollment?employee.department:department)
             ?.trim() ||
           null;
 
@@ -814,7 +820,7 @@ router.get(
  COALESCE(NULLIF(cw.start_time,''),c.start_time) AS start_time,COALESCE(NULLIF(cw.end_time,''),c.end_time) AS end_time
  FROM employees e CROSS JOIN generate_series(1,7) d(n)
  LEFT JOIN employee_day_categories dc ON dc.employee_id=e.id_remote AND dc.weekday=d.n
- JOIN categories c ON c.id=COALESCE(dc.category_id,e.category_id)
+ JOIN categories c ON c.id=COALESCE(dc.category_id,CASE WHEN NOT e.workdays_customized THEN e.category_id END)
  JOIN category_workdays cw ON cw.category_id=c.id AND cw.weekday=d.n AND cw.is_workday
  WHERE e.company_id=$1 AND e.is_active`,[device.company_id])).rows,
         assignments: result.rows,

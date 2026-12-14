@@ -371,13 +371,13 @@ private fun FormularioRegistro(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Nuevo Empleado",
+                    text = "Revisa tus datos",
                     style = MaterialTheme.typography.headlineSmall,
                     color = Color.White,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Completa los datos para registrar al empleado",
+                    text = "Completa lo que falte, toma tu foto y guarda.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = Color.White.copy(alpha = 0.8f),
                     textAlign = TextAlign.Center
@@ -469,7 +469,7 @@ private fun FormularioRegistro(
             )
 
             Text(
-                text = "Código de empleado: se asigna automáticamente",
+                text = "Código de empleado: "+estado.codigoEmpleado,
                 style = MaterialTheme.typography.bodySmall,
                 color = Color.Gray,
                 modifier = Modifier.fillMaxWidth()

@@ -11,9 +11,10 @@ const router = (0, express_1.Router)();
 const uuid = (v) => typeof v === 'string' &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
 const field = (v, limit = 120) => typeof v === 'string' ? v.trim().slice(0, limit) : '';
-router.post('/companies/:companyId/shared-checkers/:checkerId/new-employee', user_auth_1.userAuthMiddleware, user_auth_1.requirePasswordChangeComplete, (0, user_auth_1.requireRole)('admin', 'superadmin'), async (req, res) => {
-    const { companyId, checkerId } = req.params;
-    if (!uuid(companyId) || !uuid(checkerId)) {
+router.post(['/companies/:companyId/shared-checkers/:checkerId/new-employee', '/companies/:companyId/shared-employees'], user_auth_1.userAuthMiddleware, user_auth_1.requirePasswordChangeComplete, (0, user_auth_1.requireRole)('admin', 'superadmin'), async (req, res) => {
+    const companyId = req.params.companyId;
+    const checkerId = String(req.params.checkerId || req.body?.checker_id || '').trim();
+    if (!uuid(companyId) || (checkerId && !uuid(checkerId))) {
         res.status(400).json({
             error: 'Identificador inválido'
         });
@@ -76,20 +77,26 @@ router.post('/companies/:companyId/shared-checkers/:checkerId/new-employee', use
     try {
         await client.query('BEGIN');
         // Verificar que la tablet pertenezca a la empresa.
-        const checker = await client.query(`SELECT id, site_id
+        const checker = checkerId ? await client.query(`SELECT id, site_id
          FROM shared_checkers
          WHERE id = $1
            AND company_id = $2
            AND is_active = TRUE
-         FOR UPDATE`, [checkerId, companyId]);
-        if (!checker.rowCount) {
+         FOR UPDATE`, [checkerId, companyId]) : { rows: [], rowCount: 0 };
+        if (checkerId && !checker.rowCount) {
             await client.query('ROLLBACK');
             res.status(404).json({
                 error: 'Primero vincula la tablet'
             });
             return;
         }
-        const siteId = checker.rows[0].site_id;
+        const siteId = checker.rows[0]?.site_id ?? null;
+        const position = await client.query('SELECT id FROM company_positions WHERE company_id=$1 AND lower(name)=lower($2) AND is_active', [companyId, department]);
+        if (!position.rows[0]) {
+            await client.query('ROLLBACK');
+            res.status(400).json({ error: 'Selecciona un cargo activo del catálogo' });
+            return;
+        }
         // Bloqueo por empresa.
         // Utiliza el mismo bloqueo que employees.ts
         // para evitar códigos duplicados cuando se
@@ -178,23 +185,24 @@ router.post('/companies/:companyId/shared-checkers/:checkerId/new-employee', use
             department || null,
             hireDate || null
         ]);
-        // Asignar el trabajador a la tablet.
-        await client.query(`INSERT INTO shared_checker_employees (
+        // Asignación opcional.
+        if (checkerId)
+            await client.query(`INSERT INTO shared_checker_employees (
           employee_id,
           checker_id,
           company_id,
           enabled
         )
         VALUES ($1, $2, $3, TRUE)`, [
-            remoteId,
-            checkerId,
-            companyId
-        ]);
+                remoteId,
+                checkerId,
+                companyId
+            ]);
         // Confirmar ambas operaciones.
         await client.query('COMMIT');
         res.status(201).json({
             created: true,
-            assigned: true,
+            assigned: Boolean(checkerId),
             employee_id: remoteId,
             employee_code: code,
             full_name: fullName

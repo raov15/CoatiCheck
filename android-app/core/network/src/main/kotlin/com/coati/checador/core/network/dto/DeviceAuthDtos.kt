@@ -12,6 +12,7 @@ data class DeviceRegisterRequest(
 
 @Serializable
 data class DeviceRegisterResponse(
+    @SerialName("device_name") val deviceName: String? = null,
     @SerialName("device_id") val deviceId: String,
     @SerialName("auth_token") val authToken: String,
     @SerialName("site_id") val siteId: String? = null,

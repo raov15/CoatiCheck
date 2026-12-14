@@ -1,0 +1,42 @@
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/8.13/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+
+> Task :app:signingReport
+Variant: debug
+Config: debug
+Store: C:\Users\home\.android\debug.keystore
+Alias: AndroidDebugKey
+MD5: 33:FC:84:B0:08:C5:52:CC:BC:94:B9:8A:0E:AE:FD:A5
+SHA1: C3:2E:4D:7A:F3:B3:BC:FE:46:9A:25:0A:A1:8E:CF:AC:7E:1B:F2:69
+SHA-256: A5:09:32:EC:3E:62:86:F7:A5:CE:7F:87:A5:0B:C4:25:A5:60:9B:8E:13:DF:E9:F4:48:07:D8:98:EE:EC:EE:5A
+Valid until: jueves, 22 de junio de 2056
+----------
+Variant: release
+Config: release
+Store: C:\Users\home\OneDrive - jius\Escritorio\Roberto\CoatiCheck\android-app\app\coati-upload.keystore
+Alias: upload
+MD5: FF:1C:FD:63:2E:CA:1E:6F:F0:CC:24:4C:96:56:6A:9E
+SHA1: F6:EF:9E:33:95:C0:C7:B9:DF:9E:B1:3C:32:F8:64:5B:2B:62:30:CB
+SHA-256: 2C:EA:C0:91:45:25:12:29:4F:5C:D7:A3:09:32:44:CE:8C:37:15:6D:68:70:04:F4:31:DC:EA:E3:85:62:AC:71
+Valid until: martes, 3 de febrero de 2054
+----------
+Variant: debugAndroidTest
+Config: debug
+Store: C:\Users\home\.android\debug.keystore
+Alias: AndroidDebugKey
+MD5: 33:FC:84:B0:08:C5:52:CC:BC:94:B9:8A:0E:AE:FD:A5
+SHA1: C3:2E:4D:7A:F3:B3:BC:FE:46:9A:25:0A:A1:8E:CF:AC:7E:1B:F2:69
+SHA-256: A5:09:32:EC:3E:62:86:F7:A5:CE:7F:87:A5:0B:C4:25:A5:60:9B:8E:13:DF:E9:F4:48:07:D8:98:EE:EC:EE:5A
+Valid until: jueves, 22 de junio de 2056
+----------
+
+[Incubating] Problems report is available at: file:///C:/Users/home/OneDrive%20-%20jius/Escritorio/Roberto/CoatiCheck/android-app/build/reports/problems/problems-report.html
+
+Deprecated Gradle features were used in this build, making it incompatible with Gradle 9.0.
+
+You can use '--warning-mode all' to show the individual deprecation warnings and determine if they come from your own scripts or plugins.
+
+For more on this, please refer to https://docs.gradle.org/8.13/userguide/command_line_interface.html#sec:command_line_warnings in the Gradle documentation.
+
+BUILD SUCCESSFUL in 18s
+1 actionable task: 1 executed

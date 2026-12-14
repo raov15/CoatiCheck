@@ -19,19 +19,44 @@
       try{await jsonRequest('/api/admin/change-password',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({current_password:currentPassword,password:form.elements.password.value})});finish(true);}catch(error){feedback.textContent=error.message;}finally{busy=false;save.disabled=cancel.disabled=false;save.textContent='Guardar contraseña';}
     };form.elements.password.focus();
   });}
+  const feedbackStyle=document.createElement('style');
+  feedbackStyle.textContent='.nexora-login-pending{background:#b45309!important;background-image:none!important;color:#fff!important;opacity:1!important;cursor:wait!important;transform:none!important;box-shadow:0 0 0 4px #fef3c7!important}.nexora-login-pending::before{content:"";display:inline-block;width:16px;height:16px;margin-right:10px;vertical-align:middle;border:2px solid #ffffff66;border-top-color:#fff;border-radius:50%;animation:nexora-login-spin .8s linear infinite;pointer-events:none}.nexora-login-error{background:#b91c1c!important;background-image:none!important;color:#fff!important;opacity:1!important}@keyframes nexora-login-spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.nexora-login-pending::before{animation:none}}';
+  document.head?.append(feedbackStyle);
+  function loginFeedback(button,waiting,error){
+    button.classList.remove('nexora-login-pending','nexora-login-error');
+    if(waiting)button.classList.add('nexora-login-pending');
+    else if(error)button.classList.add('nexora-login-error');
+    button.disabled=waiting;
+    if(waiting)button.setAttribute('aria-busy','true');else button.removeAttribute('aria-busy');
+  }
+  function afterLoginPaint(task){
+    if(typeof requestAnimationFrame==='function')requestAnimationFrame(()=>setTimeout(task,0));
+    else setTimeout(task,0);
+  }
   let loginBusy=false;
   window.nexoraStartLogin=async function(event){
-    event.preventDefault();if(loginBusy)return;loginBusy=true;
-    const form=document.querySelector('#login'),button=form.querySelector('[type=submit]'),message=document.querySelector('#message'),previous=button.textContent;
-    button.disabled=true;button.textContent='Entrando…';form.setAttribute('aria-busy','true');message.textContent='Verificando tus datos…';
+    event.preventDefault();if(loginBusy)return;
+    const form=document.querySelector('#login'),button=form?.querySelector('[type=submit]'),message=document.querySelector('#message');
+    if(!form||!button||!message)return;
+    loginBusy=true;const previous=button.textContent;let failed=false;
+    loginFeedback(button,true,false);button.textContent='Entrando…';form.setAttribute('aria-busy','true');
+    message.setAttribute('role','status');message.setAttribute('aria-live','polite');message.style.color='#92400e';message.textContent='Recibimos tu clic. Verificando tus datos…';
+    const slow=setTimeout(()=>{if(loginBusy)message.textContent='El servidor está tardando. Tu acceso sigue en proceso; espera un momento…';},5000);
     try{
       const password=document.querySelector('#password').value;
       const data=await jsonRequest('/api/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:document.querySelector('#username').value.trim(),password})});
+      if(typeof data.token!=='string'||!data.token.trim())throw Error('El servidor no confirmó el acceso. Intenta nuevamente.');
+      clearTimeout(slow);
       sessionStorage.setItem(tokenKey,data.token);nexoraSessionExpired=false;
       if(data.must_change_password&&!await changeRequiredPassword(data.token,password)){sessionStorage.removeItem(tokenKey);message.textContent='Debes cambiar tu contraseña para continuar.';return;}
       document.querySelector('#password').value='';message.textContent='';loginView.classList.add('hidden');appView.classList.remove('hidden');setStatus('Sesión administrativa activa.');
-      // Mostrar el portal de inmediato; la carga de datos no bloquea el botón de acceso.
-      Promise.resolve().then(()=>refreshAll()).catch(error=>{console.error(error);setStatus('Entraste al portal, pero no se pudieron actualizar todos los datos. Usa Actualizar.','error');});startAutomaticRefresh();
-    }catch(error){message.textContent=error.message||'No fue posible conectar con el servidor.';}finally{loginBusy=false;button.disabled=false;button.textContent=previous;form.removeAttribute('aria-busy');}
+      const acceptedToken=data.token;
+      afterLoginPaint(()=>{
+        if(sessionStorage.getItem(tokenKey)!==acceptedToken||nexoraSessionExpired)return;
+        Promise.resolve().then(()=>refreshAll()).catch(error=>{console.error(error);if(!nexoraSessionExpired)setStatus('Entraste al portal, pero no se pudieron actualizar todos los datos. Usa Actualizar.','error');});
+        startAutomaticRefresh();
+      });
+    }catch(error){failed=true;message.style.color='#b91c1c';message.textContent=error.message||'No fue posible conectar con el servidor.';}
+    finally{clearTimeout(slow);loginBusy=false;loginFeedback(button,false,failed);button.textContent=previous;form.removeAttribute('aria-busy');}
   };
 })();

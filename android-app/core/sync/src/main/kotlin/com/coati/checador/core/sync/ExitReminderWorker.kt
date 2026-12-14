@@ -28,12 +28,30 @@ object ExitReminderScheduler {
             day.plusDays(if(end<=start)1 else 0).atTime(end).atZone(zone).toInstant().toEpochMilli()
         }.getOrNull()
     }
+    suspend fun syncDeadlines(settings:AppSettingDao, factory:com.coati.checador.core.network.CoatiApiServiceFactory) {
+        val token=settings.getValue(AppSettingEntity.KEY_AUTH_TOKEN) ?: return
+        val api=factory.create(settings.getValue(AppSettingEntity.KEY_API_BASE_URL))
+        val response=api.getJourneyDeadlines("Bearer $token")
+        for(p in response.journeys) {
+            val key="nexora.journey.${p.employee_id_local}.${p.work_date}"
+            val value=if(p.closed_at!=null) "closed" else if(p.paused) "paused" else p.expected_exit_at?.toString()
+            settings.upsert(AppSettingEntity(key,value,System.currentTimeMillis()))
+            if(p.paused||p.expected_exit_at!=null)settings.upsert(AppSettingEntity("nexora.exit.closed.${p.employee_id_local}.${p.work_date}",null,System.currentTimeMillis()))
+        }
+    }
+    suspend fun effectiveDeadline(day:LocalDate, settings:AppSettingDao, employeeId:String):Long? {
+        val policy=settings.getValue("nexora.exit.policy.$employeeId.${day.dayOfWeek.value}")
+        if(deadline(day,policy)==null)return null
+        val value=settings.getValue("nexora.journey.$employeeId.$day")
+        if(value=="paused"||value=="closed")return null
+        return value?.toLongOrNull() ?: deadline(day,policy)
+    }
     suspend fun refresh(context: Context, records: AttendanceRecordDao, settings: AppSettingDao, employeeId: String): Boolean {
         val today=Instant.now().atZone(zone).toLocalDate();var closedToday=false
         for(day in listOf(today.minusDays(1),today)) {
             val prefix="nexora_exit_${employeeId}_$day"
             val policy=settings.getValue("nexora.exit.policy.$employeeId.${day.dayOfWeek.value}")
-            val end=deadline(day,policy)
+            val end=effectiveDeadline(day,settings,employeeId)
             val marks=records.getByEmployeeAndDateRange(employeeId,day.atStartOfDay(zone).toInstant().toEpochMilli(),day.plusDays(2).atStartOfDay(zone).toInstant().toEpochMilli()-1)
             val entry=marks.firstOrNull { it.eventType=="CLOCK_IN" && Instant.ofEpochMilli(it.occurredAt).atZone(zone).toLocalDate()==day }
             val exited=entry!=null&&marks.any { it.eventType=="CLOCK_OUT"&&it.occurredAt>=entry.occurredAt }
@@ -45,7 +63,7 @@ object ExitReminderScheduler {
             for(slot in 1..4) {
                 val request=OneTimeWorkRequestBuilder<ExitReminderWorker>().setInputData(workDataOf("employee" to employeeId,"day" to day.toString(),"end" to end,"slot" to slot))
                     .setInitialDelay(maxOf(0L,end+slot*900000L-System.currentTimeMillis()),TimeUnit.MILLISECONDS).addTag(prefix).build()
-                WorkManager.getInstance(context).enqueueUniqueWork("${prefix}_$slot",ExistingWorkPolicy.KEEP,request)
+                WorkManager.getInstance(context).enqueueUniqueWork("${prefix}_${end}_$slot",ExistingWorkPolicy.KEEP,request)
             }
         }
         return closedToday
@@ -55,14 +73,19 @@ object ExitReminderScheduler {
 @HiltWorker
 class ExitReminderWorker @AssistedInject constructor(
     @Assisted context: Context,@Assisted params: WorkerParameters,
-    private val records: AttendanceRecordDao,private val settings: AppSettingDao,private val employees: EmployeeDao
+    private val records: AttendanceRecordDao,private val settings: AppSettingDao,private val employees: EmployeeDao,
+    private val apiFactory: com.coati.checador.core.network.CoatiApiServiceFactory
 ): CoroutineWorker(context,params) {
     override suspend fun doWork():Result {
         val id=inputData.getString("employee")?:return Result.success()
         val day=runCatching { LocalDate.parse(inputData.getString("day")) }.getOrNull()?:return Result.success()
         val end=inputData.getLong("end",0L);val slot=inputData.getInt("slot",0)
-        val current=ExitReminderScheduler.deadline(day,settings.getValue("nexora.exit.policy.$id.${day.dayOfWeek.value}"))
-        if(current!=end)return Result.success()
+        try { ExitReminderScheduler.syncDeadlines(settings,apiFactory) } catch(error:Exception) {
+            // Do not close a paused/changed shift using a stale deadline while offline.
+            return Result.retry()
+        }
+        val current=ExitReminderScheduler.effectiveDeadline(day,settings,id)
+        if(current!=end){ExitReminderScheduler.refresh(applicationContext,records,settings,id);return Result.success()}
         val zone=ZoneId.of("America/Mexico_City")
         val marks=records.getByEmployeeAndDateRange(id,day.atStartOfDay(zone).toInstant().toEpochMilli(),day.plusDays(2).atStartOfDay(zone).toInstant().toEpochMilli()-1)
         val entry=marks.firstOrNull { it.eventType=="CLOCK_IN"&&Instant.ofEpochMilli(it.occurredAt).atZone(zone).toLocalDate()==day }?:return Result.success()

@@ -31,6 +31,9 @@ interface DeviceDao {
     """)
     suspend fun updateRegistration(idLocal: String, idRemote: String, authToken: String)
 
+    @Query("UPDATE devices SET device_name = :name WHERE id_local = :idLocal")
+    suspend fun updateDeviceName(idLocal: String, name: String)
+
     @Query("UPDATE devices SET auth_token = :token WHERE id_local = :idLocal")
     suspend fun updateAuthToken(idLocal: String, token: String)
 

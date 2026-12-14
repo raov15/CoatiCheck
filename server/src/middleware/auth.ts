@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import pool from '../db/client';
 import jwt, { JwtPayload } from 'jsonwebtoken';
 
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -11,11 +12,11 @@ interface DeviceTokenPayload extends JwtPayload {
   deviceId: string;
 }
 
-export function authMiddleware(
+export async function authMiddleware(
   req: AuthRequest,
   res: Response,
   next: NextFunction,
-): void {
+): Promise<void> {
   if (!JWT_SECRET) {
     res.status(500).json({ error: 'JWT_SECRET no está configurado' });
     return;
@@ -48,6 +49,8 @@ export function authMiddleware(
       return;
     }
 
+    const device=(await pool.query('SELECT personal_enrollment,auth_token FROM devices WHERE id_remote=$1',[(payload as DeviceTokenPayload).deviceId])).rows[0];
+    if(!device || device.personal_enrollment && device.auth_token!==token){res.status(401).json({error:'Dispositivo desvinculado; solicita un nuevo código'});return;}
     req.deviceId = (payload as DeviceTokenPayload).deviceId;
     next();
   } catch {

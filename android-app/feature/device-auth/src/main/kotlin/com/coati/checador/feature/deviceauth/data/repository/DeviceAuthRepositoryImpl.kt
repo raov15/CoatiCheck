@@ -280,6 +280,8 @@ class DeviceAuthRepositoryImpl @Inject constructor(
                     )
                 )
 
+            response.deviceName?.let { deviceDao.updateDeviceName(current.idLocal, it) }
+
             val now =
                 System.currentTimeMillis()
 

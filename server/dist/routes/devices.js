@@ -158,7 +158,7 @@ router.post('/enroll', async (req, res) => {
     const client = await client_1.default.connect();
     try {
         await client.query('BEGIN');
-        const enrollment = await client.query(`SELECT ec.id, ec.company_id, ec.site_id
+        const enrollment = await client.query(`SELECT ec.id, ec.company_id, ec.site_id, ec.position_id
        FROM device_enrollment_codes ec
        JOIN companies c
          ON c.id = ec.company_id
@@ -222,8 +222,8 @@ router.post('/enroll', async (req, res) => {
         }
         const authToken = jsonwebtoken_1.default.sign({ deviceId }, JWT_SECRET, { expiresIn: TOKEN_EXPIRY });
         await client.query(`UPDATE devices
-       SET auth_token = $1
-       WHERE id_remote = $2`, [authToken, deviceId]);
+       SET auth_token = $1, position_id=$3
+       WHERE id_remote = $2`, [authToken, deviceId, enrollmentRow.position_id ?? null]);
         await client.query(`UPDATE device_enrollment_codes
        SET used_at = NOW()
        WHERE id = $1`, [enrollmentRow.id]);

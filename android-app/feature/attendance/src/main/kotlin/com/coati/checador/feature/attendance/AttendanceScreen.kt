@@ -437,15 +437,7 @@ fun AttendanceScreen(
                         )
                     }
 
-                    IconButton(
-                        onClick = onOpenSettings
-                    ) {
 
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = "Configuración"
-                        )
-                    }
 
                     IconButton(
                         onClick = onClose

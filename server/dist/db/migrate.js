@@ -28,6 +28,8 @@ async function initDb() {
        CENTROS DE TRABAJO
     ========================================================= */
 
+    ALTER TABLE companies ADD COLUMN IF NOT EXISTS configuration_password_hash TEXT;
+
     CREATE TABLE IF NOT EXISTS sites (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       company_id UUID NOT NULL
@@ -154,6 +156,13 @@ async function initDb() {
     ALTER TABLE categories
       ADD COLUMN IF NOT EXISTS meal_end_time TEXT;
 
+    ALTER TABLE categories
+      ADD COLUMN IF NOT EXISTS meal_duration_minutes INTEGER NOT NULL DEFAULT 60;
+    ALTER TABLE categories
+      ADD COLUMN IF NOT EXISTS rest_start_time TEXT;
+    ALTER TABLE categories
+      ADD COLUMN IF NOT EXISTS rest_duration_minutes INTEGER NOT NULL DEFAULT 30;
+
     /* =========================================================
        DÍAS LABORALES POR CATEGORÍA
 
@@ -228,6 +237,8 @@ async function initDb() {
     /* =========================================================
        DISPOSITIVOS
     ========================================================= */
+
+    ALTER TABLE categories ADD COLUMN IF NOT EXISTS shift_type TEXT;
 
     CREATE TABLE IF NOT EXISTS devices (
       id_remote UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -735,6 +746,9 @@ async function initDb() {
     CREATE INDEX IF NOT EXISTS idx_employees_hire_date
       ON employees(hire_date);
 
+    ALTER TABLE employees ADD COLUMN IF NOT EXISTS shift_type TEXT;
+    ALTER TABLE employees ADD COLUMN IF NOT EXISTS daily_salary NUMERIC(12,2);
+
     CREATE INDEX IF NOT EXISTS idx_employees_rfc
       ON employees(rfc);
 
@@ -878,6 +892,86 @@ async function initDb() {
       ON attendance_auto_incidents(company_id, attendance_record_id, origin)
       WHERE attendance_record_id IS NOT NULL;
   `);
+    // Conserva los conceptos permitidos por instalaciones anteriores y añade
+    // la etiqueta neutral que queda pendiente de calificación administrativa.
+    await client_1.default.query(`
+DO $coati_concept$
+DECLARE
+  existing_rule TEXT;
+BEGIN
+  SELECT pg_get_expr(conbin, conrelid) INTO existing_rule
+  FROM pg_constraint
+  WHERE conrelid = 'public.attendance_auto_incidents'::regclass
+    AND conname = 'attendance_auto_incidents_concept_check'
+    AND contype = 'c';
+
+  IF existing_rule IS NOT NULL
+     AND position(quote_literal('Incidencia') IN existing_rule) = 0 THEN
+    ALTER TABLE public.attendance_auto_incidents
+      DROP CONSTRAINT attendance_auto_incidents_concept_check;
+    EXECUTE format(
+      'ALTER TABLE public.attendance_auto_incidents ADD CONSTRAINT attendance_auto_incidents_concept_check CHECK ((%s) OR concept = %L)',
+      existing_rule, 'Incidencia'
+    );
+  END IF;
+END;
+$coati_concept$;
+  `);
+    await client_1.default.query(`
+    CREATE TABLE IF NOT EXISTS company_positions(
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      name TEXT NOT NULL CHECK(length(trim(name)) BETWEEN 1 AND 120),
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_company_position_name ON company_positions(company_id,(lower(name)));
+    INSERT INTO company_positions(company_id,name)
+    SELECT DISTINCT c.id, names.name FROM companies c
+    CROSS JOIN LATERAL (
+      SELECT name FROM (VALUES ('Desarrollador web'),('Programador'),('Contador')) defaults(name)
+      UNION SELECT trim(e.department) FROM employees e WHERE e.company_id=c.id AND NULLIF(trim(e.department),'') IS NOT NULL
+    ) names
+    WHERE NOT EXISTS(SELECT 1 FROM company_positions p WHERE p.company_id=c.id)
+    ON CONFLICT DO NOTHING;
+    ALTER TABLE device_enrollment_codes ADD COLUMN IF NOT EXISTS position_id UUID REFERENCES company_positions(id);
+    ALTER TABLE devices ADD COLUMN IF NOT EXISTS position_id UUID REFERENCES company_positions(id);
+    CREATE TABLE IF NOT EXISTS employee_vacations(id UUID PRIMARY KEY DEFAULT gen_random_uuid(),company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,employee_id UUID NOT NULL REFERENCES employees(id_remote) ON DELETE CASCADE,start_date DATE NOT NULL,end_date DATE NOT NULL,days_taken NUMERIC NOT NULL,notes TEXT,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+    ALTER TABLE employee_vacations ADD COLUMN IF NOT EXISTS advance_confirmed BOOLEAN NOT NULL DEFAULT FALSE;
+    UPDATE attendance_auto_incidents SET notes='SIN REGISTRO DE ENTRADA (probable ausentismo)'
+      WHERE origin='ABSENCE' AND status='pending' AND notes='Sin registro de entrada al cumplirse el plazo';
+
+DO $nexora$
+DECLARE t TEXT; rule TEXT; constraint_name TEXT; required TEXT;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['qualified_incidents','attendance_auto_incidents','category_incidence_values'] LOOP
+    constraint_name := t || '_concept_check';
+    SELECT pg_get_expr(conbin,conrelid) INTO rule FROM pg_constraint
+      WHERE conrelid=('public.'||t)::regclass AND conname=constraint_name AND contype='c';
+    IF rule IS NOT NULL AND EXISTS(SELECT 1 FROM unnest(ARRAY['Incidencia','Ausentismo','Retardo','Permiso médico justificado','Permiso médico no justificado','Permiso no autorizado','Falta justificada','Salida no autorizada','Salida autorizada','Tiempo extraordinario','Historial']) value WHERE position(quote_literal(value) IN rule)=0) THEN
+      EXECUTE format('ALTER TABLE public.%I DROP CONSTRAINT %I',t,constraint_name);
+      EXECUTE format('ALTER TABLE public.%I ADD CONSTRAINT %I CHECK ((%s) OR concept IN (''Incidencia'',''Ausentismo'',''Retardo'',''Permiso médico justificado'',''Permiso médico no justificado'',''Permiso no autorizado'',''Falta justificada'',''Salida no autorizada'',''Salida autorizada'',''Tiempo extraordinario'',''Historial''))',t,constraint_name,rule);
+    END IF;
+  END LOOP;
+END;
+$nexora$;`);
+    await client_1.default.query(`ALTER TABLE devices ADD COLUMN IF NOT EXISTS personal_enrollment BOOLEAN NOT NULL DEFAULT FALSE;
+ ALTER TABLE employees ADD COLUMN IF NOT EXISTS workdays_customized BOOLEAN NOT NULL DEFAULT FALSE;
+ ALTER TABLE employees ADD COLUMN IF NOT EXISTS workdays_customized_at TIMESTAMPTZ;
+ ALTER TABLE employees ADD COLUMN IF NOT EXISTS mobile_photo BYTEA;
+ ALTER TABLE employees ADD COLUMN IF NOT EXISTS mobile_profile_completed BOOLEAN NOT NULL DEFAULT FALSE;
+ CREATE UNIQUE INDEX IF NOT EXISTS devices_personal_employee_unique ON devices(employee_id) WHERE personal_enrollment=TRUE AND employee_id IS NOT NULL;
+ CREATE TABLE IF NOT EXISTS employee_day_categories(employee_id UUID NOT NULL REFERENCES employees(id_remote) ON DELETE CASCADE,weekday SMALLINT NOT NULL CHECK(weekday BETWEEN 1 AND 7),category_id UUID NOT NULL REFERENCES categories(id),PRIMARY KEY(employee_id,weekday));
+ CREATE TABLE IF NOT EXISTS employee_enrollment_credentials(employee_id UUID PRIMARY KEY REFERENCES employees(id_remote) ON DELETE CASCADE,code_hash TEXT UNIQUE NOT NULL,encrypted_code TEXT NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());`);
+    await client_1.default.query(`CREATE TABLE IF NOT EXISTS employee_journeys(
+ id UUID PRIMARY KEY DEFAULT gen_random_uuid(), company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+ employee_id UUID NOT NULL REFERENCES employees(id_remote) ON DELETE CASCADE,entry_at BIGINT NOT NULL,work_date DATE NOT NULL,
+ target_ms BIGINT NOT NULL CHECK(target_ms>0),scheduled_break_ms BIGINT NOT NULL DEFAULT 0,overtime_allowed BOOLEAN NOT NULL DEFAULT TRUE,
+ expected_exit_at BIGINT,closed_at BIGINT,shortfall_ms BIGINT NOT NULL DEFAULT 0,resolved_at TIMESTAMPTZ,resolved_by UUID REFERENCES users(id),resolution_note TEXT,
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),UNIQUE(employee_id,entry_at));
+ CREATE TABLE IF NOT EXISTS employee_journey_pauses(id UUID PRIMARY KEY DEFAULT gen_random_uuid(),journey_id UUID NOT NULL REFERENCES employee_journeys(id) ON DELETE CASCADE,
+ started_at BIGINT NOT NULL,ended_at BIGINT CHECK(ended_at>=started_at),paused_by UUID REFERENCES users(id),resumed_by UUID REFERENCES users(id));
+ CREATE UNIQUE INDEX IF NOT EXISTS one_open_journey_pause ON employee_journey_pauses(journey_id) WHERE ended_at IS NULL;`);
     const bootstrapPassword = process.env.ADMIN_BOOTSTRAP_PASSWORD;
     if (bootstrapPassword) {
         const passwordHash = await bcryptjs_1.default.hash(bootstrapPassword, 12);
@@ -904,4 +998,31 @@ async function initDb() {
             'Administrador inicial',
         ]);
     }
+    await client_1.default.query(`WITH days AS (
+      SELECT DISTINCT company_id,employee_id,incident_date FROM qualified_incidents
+      WHERE concept='Retardo'
+    ), numbered AS (
+      SELECT company_id,employee_id,incident_date,ROW_NUMBER() OVER(PARTITION BY company_id,employee_id,date_trunc('week',incident_date) ORDER BY incident_date) AS n FROM days
+    ), ranked AS (
+      SELECT q.id,q.category_id,n.n,ROW_NUMBER() OVER(PARTITION BY q.company_id,q.employee_id,q.incident_date ORDER BY q.qualified_at,q.id) AS day_n
+      FROM qualified_incidents q JOIN numbered n ON n.incident_date=q.incident_date AND n.company_id=q.company_id AND n.employee_id=q.employee_id
+      WHERE q.concept='Retardo'
+    ) UPDATE qualified_incidents AS q SET applied_value=CASE WHEN r.n%3=0 AND r.day_n=1
+      THEN COALESCE((SELECT value FROM category_incidence_values WHERE category_id=r.category_id AND concept='Ausentismo' LIMIT 1),0)
+      ELSE 0 END FROM ranked r WHERE q.id=r.id`);
+    await client_1.default.query(`CREATE TABLE IF NOT EXISTS automatic_shift_closures(
+ company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,employee_id UUID NOT NULL REFERENCES employees(id_remote) ON DELETE CASCADE,
+ work_date DATE NOT NULL,scheduled_exit_at BIGINT NOT NULL,closed_at BIGINT NOT NULL,reason TEXT NOT NULL DEFAULT 'No marcó salida',
+ PRIMARY KEY(company_id,employee_id,work_date));
+ CREATE TABLE IF NOT EXISTS exit_policy_activation(id BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK(id),enabled_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+ INSERT INTO exit_policy_activation(id) VALUES(TRUE) ON CONFLICT DO NOTHING;`);
+    await client_1.default.query(`ALTER TABLE attendance_records ADD COLUMN IF NOT EXISTS record_origin TEXT;
+ UPDATE attendance_records a SET record_origin=CASE WHEN EXISTS(SELECT 1 FROM devices d WHERE d.id_remote::text=a.device_id OR d.id_local=a.device_id) THEN 'MOBILE' ELSE 'UNKNOWN' END WHERE record_origin IS NULL;
+ DO $origin$ BEGIN IF to_regclass('public.shared_checkers') IS NOT NULL THEN
+ EXECUTE 'UPDATE attendance_records a SET record_origin=''SHARED'' WHERE record_origin=''UNKNOWN'' AND EXISTS(SELECT 1 FROM shared_checkers sc WHERE sc.id::text=a.device_id)'; END IF;END $origin$;
+ CREATE TABLE IF NOT EXISTS administrative_attendance_policies(company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,employee_id UUID PRIMARY KEY REFERENCES employees(id_remote) ON DELETE CASCADE,active BOOLEAN NOT NULL DEFAULT TRUE,start_date DATE NOT NULL,confirmed_through DATE);
+ CREATE TABLE IF NOT EXISTS administrative_attendance_batches(id UUID PRIMARY KEY DEFAULT gen_random_uuid(),company_id UUID NOT NULL REFERENCES companies(id),confirmed_by UUID REFERENCES users(id),browser_id TEXT NOT NULL,confirmed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),from_date DATE NOT NULL,to_date DATE NOT NULL,details JSONB NOT NULL);
+ ALTER TABLE attendance_records ADD COLUMN IF NOT EXISTS administrative_batch_id UUID REFERENCES administrative_attendance_batches(id);
+ `);
+    await client_1.default.query('ALTER TABLE administrative_attendance_policies ADD COLUMN IF NOT EXISTS entry_time TEXT; ALTER TABLE administrative_attendance_policies ADD COLUMN IF NOT EXISTS exit_time TEXT;');
 }

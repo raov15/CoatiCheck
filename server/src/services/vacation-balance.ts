@@ -11,6 +11,8 @@ export function vacationBalance(hireDate: string | Date | null, taken: number, t
     if (today.slice(5) < hire.slice(5)) years--;
   }
   let accrued = 0;
-  for (let year = 1; year <= years; year++) accrued += annualVacationDays(year);
-  return { years, accrued, taken, available: accrued - taken, debt: Math.max(0, taken-accrued) };
+  // Opening balance: no awards for anniversaries before 2026. Seniority is preserved.
+  const firstYear = Math.max(1, 2026 - Number(hire.slice(0,4)));
+  for (let year = firstYear; year <= years; year++) accrued += annualVacationDays(year);
+  return { years, accrued, taken, available: accrued - taken, debt: Math.max(0, taken-accrued), accrual_start_year: 2026 };
 }

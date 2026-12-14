@@ -1,0 +1,9 @@
+NEXORA - EMPRESA SELECCIONADA ARRIBA EN LAS PESTANAS
+Copia server dentro de CoatiCheck y acepta reemplazar los archivos. Presiona Ctrl + F5.
+Incluye el nuevo archivo company-banners.js: debe copiarse junto con index.html.
+Se aplica a Inicio, Trabajadores, Checadores compartidos, Centros de trabajo, Incidencias, Agregar administrador y Configuracion.
+El bloque Empresa seleccionada queda arriba, con selector ancho y visible al desplazarse. En Trabajadores, Dispositivo queda debajo del selector de empresa.
+Los selectores internos de checadores y centros se sincronizan con la empresa de arriba. Se preservan los eventos y la asociacion de los campos requeridos con sus formularios.
+Incluye la alerta de guardado y las mejoras de captura anteriores.
+No requiere reconstruir API, reiniciar Docker ni generar APK.
+Pruebas aprobadas: siete pestanas en escritorio y movil, eventos del selector, asociaciones con formularios, sincronizacion de centros/checadores y alta manual de trabajador.

@@ -11,7 +11,7 @@ const access = (req: UserAuthRequest, res: Response) => {
   return allowed;
 };
 router.use('/companies/:companyId',userAuthMiddleware, requirePasswordChangeComplete);
-router.get('/companies/:companyId/administrative-workers',async(req:UserAuthRequest,res:Response):Promise<void>=>{if(!access(req,res))return;try{res.json((await pool.query('SELECT e.employee_code FROM administrative_attendance_policies p JOIN employees e ON e.id_remote=p.employee_id WHERE p.company_id=$1 AND p.active AND e.is_active',[req.params.companyId])).rows);}catch(e){res.status(500).json({error:'No se pudo consultar el registro'});}});
+router.get('/companies/:companyId/administrative-workers',async(req:UserAuthRequest,res:Response):Promise<void>=>{if(!access(req,res))return;try{res.json((await pool.query('SELECT e.employee_code FROM administrative_attendance_policies p JOIN employees e ON e.id_remote=p.employee_id WHERE p.company_id=$1 AND p.active AND e.is_active',[req.params.companyId])).rows);}catch(e){res.status(500).json({error:'No se pudo consultar el registro administrativo'});}});
 router.get('/companies/:companyId/positions', async (req: UserAuthRequest,res:Response):Promise<void>=>{
   if(!access(req,res)) return;
   try {
@@ -57,7 +57,7 @@ router.get('/companies/:companyId/employees/:employeeCode/vacations',async(req:U
     if(!e.rows[0]){res.status(404).json({error:'Trabajador no encontrado'});return;}
     const employee=e.rows[0];
     const rows=await pool.query('SELECT * FROM employee_vacations WHERE company_id=$1 AND employee_id=$2 ORDER BY start_date DESC,created_at DESC',[req.params.companyId,employee.id_remote]);
-    const taken=rows.rows.reduce((sum:number,r:any)=>sum+Number(r.days_taken),0);
+    const taken=rows.rows.reduce((sum:number,r:any)=>sum+(String(r.start_date instanceof Date?r.start_date.toISOString():r.start_date).slice(0,10)>='2026-01-01'?Number(r.days_taken):0),0);
     res.json({employee_code:employee.employee_code,employee_name:employee.full_name,hire_date:employee.hire_date,
       total_taken:taken,...vacationBalance(employee.hire_date,taken,employee.today),vacations:rows.rows});
   }catch(error){console.error('Error consultando saldo:',error);res.status(500).json({error:'No se pudo consultar el saldo de vacaciones'});}
@@ -74,7 +74,7 @@ router.post('/companies/:companyId/employees/:employeeCode/vacations',requireRol
       FROM employees WHERE company_id=$1 AND employee_code=$2 AND is_active FOR UPDATE`,[req.params.companyId,req.params.employeeCode])).rows[0];
     if(!employee){await client.query('ROLLBACK');res.status(404).json({error:'Trabajador no encontrado'});return;}
     const existing=await client.query('SELECT * FROM employee_vacations WHERE company_id=$1 AND employee_id=$2',[req.params.companyId,employee.id_remote]);
-    const taken=existing.rows.reduce((sum:number,r:any)=>sum+Number(r.days_taken),0);
+    const taken=existing.rows.reduce((sum:number,r:any)=>sum+(String(r.start_date instanceof Date?r.start_date.toISOString():r.start_date).slice(0,10)>='2026-01-01'?Number(r.days_taken):0),0);
     const balance=vacationBalance(employee.hire_date,taken,employee.today);
     const duplicate=existing.rows.find((r:any)=>String(r.start_date instanceof Date?r.start_date.toISOString():r.start_date).slice(0,10)===start&&String(r.end_date instanceof Date?r.end_date.toISOString():r.end_date).slice(0,10)===end&&Number(r.days_taken)===days);
     if(duplicate){await client.query('COMMIT');res.json({saved:true,vacation:duplicate,...balance});return;}
